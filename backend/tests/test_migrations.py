@@ -3692,3 +3692,72 @@ def test_calendar_downgrade_refuses_to_destroy_credentials(
         with tenant_context(people.a) as conn:
             conn.execute(text("DELETE FROM google_calendar_connections"))
         command.upgrade(cfg, "head")
+
+
+HISTORY_COLUMNS = text("SELECT * FROM own_bookings(NULL, NULL, NULL, 1)")
+HISTORY_COLUMNS_0058 = [
+    "business_name",
+    "business_slug",
+    "starts_at",
+    "ends_at",
+    "status",
+    "service_name",
+    "price_amount_minor",
+    "price_currency",
+    "worker_display_name",
+    "sort_key",
+]
+
+
+def test_0113_round_trips_the_history_time_zone(
+    migrate_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = lock_timeout_config(monkeypatch)
+    m = migration("0113_history_time_zone.py")
+    with migrate_engine.connect() as conn:
+        at_head, *posture = conn.exec_driver_sql(m.FUNCTION_STATE).one()
+        assert list(conn.execute(HISTORY_COLUMNS).keys()) == [
+            *HISTORY_COLUMNS_0058,
+            "business_timezone",
+        ]
+    try:
+        command.downgrade(cfg, m.down_revision)
+        with migrate_engine.connect() as conn:
+            before, *restored_posture = conn.exec_driver_sql(m.FUNCTION_STATE).one()
+            assert restored_posture == posture
+            assert before == apply_edits(at_head, reversed_edits(m.EDITS))
+            assert list(conn.execute(HISTORY_COLUMNS).keys()) == HISTORY_COLUMNS_0058
+    finally:
+        command.upgrade(cfg, "head")
+    with migrate_engine.connect() as conn:
+        assert tuple(conn.exec_driver_sql(m.FUNCTION_STATE).one()) == (at_head, *posture)
+        assert list(conn.execute(HISTORY_COLUMNS).keys())[-1] == "business_timezone"
+
+
+SECTIONS_EXIST = text(
+    "SELECT to_regprocedure('own_bookings_in(bytea,boolean,timestamptz,bytea,integer)') IS NOT NULL"
+)
+
+
+def test_0114_round_trips_the_history_sections(
+    migrate_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = lock_timeout_config(monkeypatch)
+    m = migration("0114_history_sections.py")
+    zone = migration("0113_history_time_zone.py")
+    with migrate_engine.connect() as conn:
+        assert conn.scalar(SECTIONS_EXIST) is True
+        own_bookings = conn.exec_driver_sql(zone.FUNCTION_STATE).scalar_one()
+        assert m.ROWS.strip() in own_bookings
+        assert m.USABLE in own_bookings
+        assert m.FUNCTION.count(m.ROWS) == 2
+    try:
+        command.downgrade(cfg, m.down_revision)
+        with migrate_engine.connect() as conn:
+            assert conn.scalar(SECTIONS_EXIST) is False
+            assert conn.exec_driver_sql(zone.FUNCTION_STATE).scalar_one() == own_bookings
+    finally:
+        command.upgrade(cfg, "head")
+    with migrate_engine.connect() as conn:
+        assert conn.scalar(SECTIONS_EXIST) is True
+        assert conn.exec_driver_sql(zone.FUNCTION_STATE).scalar_one() == own_bookings

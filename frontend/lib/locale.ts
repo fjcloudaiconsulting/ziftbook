@@ -3,6 +3,7 @@
 
 import { routing } from "../i18n/routing.ts";
 import { guardedWrite } from "./console.ts";
+import { personalPage } from "./personal-pages.ts";
 
 export type Locale = (typeof routing.locales)[number];
 
@@ -109,6 +110,33 @@ export async function savePickedLanguage(
  * is a follow-up for the owner). */
 export function isAdminPath(pathname: string): boolean {
   return pathname === "/admin" || pathname.startsWith("/admin/");
+}
+
+/** next-intl gives the language switcher a pathname without its locale prefix. */
+export function usesSavedPublicLanguage(pathname: string): boolean {
+  return !isAdminPath(pathname) && !personalPage(pathname, []);
+}
+
+export async function readSavedPublicLanguage(
+  pathname: string,
+  url: Locale,
+  readSession: () => Promise<{ status: number; data?: Identity & { locale?: string | null } }>,
+): Promise<{ viewer: Identity; locale: Locale } | null> {
+  if (!usesSavedPublicLanguage(pathname)) return null;
+  const { status, data } = await readSession();
+  if (status !== 200 || !data) return null;
+  return {
+    viewer: { user_id: data.user_id, tenant_id: data.tenant_id },
+    locale: resolveLocale({
+      own: data.locale,
+      signedIn: true,
+      surface: "public",
+      browser: [],
+      business: null,
+      url,
+      picked: pickedHere(data.user_id),
+    }),
+  };
 }
 
 /** Whether the language button moves the page itself after a pick. The console's shell moves it
