@@ -14,6 +14,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
@@ -23,6 +24,7 @@ from app import logs
 from app.db import tenant_context
 from app.stripe_gateway import (
     Account,
+    CouponInfo,
     Failed,
     FeesCollector,
     Gateway,
@@ -30,7 +32,9 @@ from app.stripe_gateway import (
     IntentState,
     Kind,
     Mode,
+    PriceInfo,
     RefundState,
+    SubscriptionInfo,
 )
 
 WEBHOOK_SECRET = "whsec_test_secret_not_a_real_one"
@@ -76,6 +80,16 @@ class FakeGateway(Gateway):
         # Runs once a refund is made, before the caller has its answer.
         self.after_refund: Callable[[], None] | None = None
         self.refund_params: dict[str, int] = {}
+        # The platform account's Prices and coupons, by id: an id not here is Stripe's 404.
+        self.prices: dict[str, PriceInfo] = {}
+        self.coupons: dict[str, CouponInfo] = {}
+        # ZIF-79: the portal's plan list as last synced.
+        self.portal: dict[str, list[str]] | None = None
+        self.checkout_sessions: dict[str, str] = {}
+        self.checkout_params: dict[str, tuple[Any, ...]] = {}
+        # Platform subscriptions by id, and those whose latest invoice was refunded.
+        self.subscriptions: dict[str, dict[str, Any]] = {}
+        self.refunded_subscriptions: list[str] = []
 
     @contextmanager
     def _keyed(self, key: str) -> Iterator[None]:
@@ -163,6 +177,18 @@ class FakeGateway(Gateway):
         self._enter("register_domain", account=account, host=host)
         if host not in self.accounts[account]["domains"]:
             self.accounts[account]["domains"].append(host)
+
+    def retrieve_price(self, price_id: str) -> PriceInfo:
+        self._enter("retrieve_price", price_id=price_id)
+        if price_id not in self.prices:
+            raise Failed("invalid", "req_fake")
+        return self.prices[price_id]
+
+    def retrieve_coupon(self, coupon_id: str) -> CouponInfo:
+        self._enter("retrieve_coupon", coupon_id=coupon_id)
+        if coupon_id not in self.coupons:
+            raise Failed("invalid", "req_fake")
+        return self.coupons[coupon_id]
 
     def create_check(
         self,
@@ -284,6 +310,7 @@ class FakeGateway(Gateway):
             got["failed"],
             got["client_secret"],
             got["fee"],
+            got.get("charged_at"),
         )
 
     def cancel_intent(self, account: str, intent_id: str) -> str:
@@ -300,6 +327,7 @@ class FakeGateway(Gateway):
         held = got["type"] == "payment" and got["capture"] == "manual"
         got["status"] = "requires_capture" if held else "succeeded"
         got["failed"] = False
+        got["charged_at"] = datetime.now(UTC)
 
     def refund(
         self,
@@ -381,6 +409,96 @@ class FakeGateway(Gateway):
     def latest(self, booking_id: str) -> str:
         """The newest intent made for the booking."""
         return [i for i, got in self.intents.items() if got["booking_id"] == str(booking_id)][-1]
+
+    # ZIF-79: the platform's own billing.
+
+    def create_checkout(
+        self,
+        *,
+        customer: str | None,
+        price: str,
+        coupon: str | None,
+        tenant_id: str,
+        trial_end: int | None,
+        success_url: str,
+        cancel_url: str,
+        locale: str,
+        idempotency_key: str,
+    ) -> str:
+        self._enter(
+            "create_checkout",
+            customer=customer,
+            price=price,
+            coupon=coupon,
+            tenant_id=tenant_id,
+            trial_end=trial_end,
+            success_url=success_url,
+            cancel_url=cancel_url,
+            locale=locale,
+            key=idempotency_key,
+        )
+        # Same key, same session, as Stripe answers within its idempotency window; the same key
+        # with other params is refused.
+        params = (customer, price, coupon, tenant_id, trial_end, success_url, cancel_url, locale)
+        if self.checkout_params.setdefault(idempotency_key, params) != params:
+            raise Failed("invalid", "req_fake")
+        return self.checkout_sessions.setdefault(
+            idempotency_key, f"https://checkout.stripe.test/c/{uuid.uuid4().hex}"
+        )
+
+    def create_portal(self, customer: str, return_url: str, locale: str) -> str:
+        self._enter("create_portal", customer=customer, return_url=return_url, locale=locale)
+        return f"https://billing.stripe.test/p/{customer}"
+
+    def sync_portal_configuration(self, prices: dict[str, list[str]]) -> None:
+        self._enter("sync_portal_configuration", prices=prices)
+        self.portal = prices
+
+    def list_prices(self, ids: list[str]) -> dict[str, PriceInfo]:
+        self._enter("list_prices", ids=list(ids))
+        listed = {i: p for i, p in self.prices.items() if p.active and p.recurring}
+        return {i: listed[i] for i in ids if i in listed}
+
+    def retrieve_subscription(self, sub_id: str) -> SubscriptionInfo:
+        self._enter("retrieve_subscription", sub_id=sub_id)
+        got = self.subscriptions[sub_id]
+        return SubscriptionInfo(
+            sub_id,
+            got["customer"],
+            got["status"],
+            got["price_id"],
+            got["current_period_end"],
+            got["cancel_at_period_end"],
+            got["tenant_id"],
+        )
+
+    def cancel_subscription(self, sub_id: str, *, prorate: bool) -> None:
+        self._enter("cancel_subscription", sub_id=sub_id, prorate=prorate)
+        self.subscriptions[sub_id]["status"] = "canceled"
+
+    def refund_latest_invoice(self, sub_id: str) -> None:
+        self._enter("refund_latest_invoice", sub_id=sub_id)
+        if sub_id not in self.refunded_subscriptions:  # as Stripe's idempotency key answers
+            self.refunded_subscriptions.append(sub_id)
+
+    def add_subscription(
+        self,
+        tenant_id: object,
+        price_id: str | None,
+        status: str = "active",
+        customer: str | None = None,
+    ) -> str:
+        """A subscription Checkout made at Stripe, with the tenant in its metadata (None: none)."""
+        sub_id = "sub_" + uuid.uuid4().hex[:20]
+        self.subscriptions[sub_id] = {
+            "customer": customer or "cus_" + uuid.uuid4().hex[:14],
+            "status": status,
+            "price_id": price_id,
+            "current_period_end": datetime(2030, 1, 31, tzinfo=UTC),
+            "cancel_at_period_end": False,
+            "tenant_id": None if tenant_id is None else str(tenant_id),
+        }
+        return sub_id
 
 
 def signed(body: bytes, secret: str = WEBHOOK_SECRET, t: int | None = None) -> dict[str, str]:

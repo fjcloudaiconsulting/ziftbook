@@ -2,7 +2,16 @@ from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+
+# ZIF-58: the permanent wire contract for an erased client, shared by every model that names a
+# booking's client (app.bookings.BookingRow, InTheWay) and pinned in
+# tests/test_erased_client_reads.py. client_name stays a string, never null.
+CLIENT_NAME = (
+    'The client\'s name. "" exactly when client_erased is true: an erased client has no name, '
+    "and the console shows it as an erased client."
+)
+CLIENT_ERASED = 'True when the client was erased; client_name is then "".'
 
 
 class InTheWay(BaseModel):
@@ -11,7 +20,8 @@ class InTheWay(BaseModel):
     id: UUID
     starts_at: datetime
     ends_at: datetime
-    client_name: str
+    client_name: str = Field(description=CLIENT_NAME)
+    client_erased: bool = Field(description=CLIENT_ERASED)
     service_name: dict[str, str]  # all three locales, as snapshotted (BookingRow.service_name)
     status: Literal["pending", "confirmed"]
 
@@ -30,6 +40,12 @@ class Error(BaseModel):
     # first, and how many there are in all.
     bookings: list[InTheWay] | None = None
     total: int | None = None
+    # Only plan_limit sets these (ZIF-78, a 402): the feature the plan lacks, and its count, or null
+    # for a flag. The handler keeps limit's null whenever feature is set.
+    feature: str | None = None
+    limit: int | None = None
+    # Only invalid_values sets it (ZIF-78, admin plan and override writes): the key refused.
+    key: str | None = None
 
 
 class ApiError(Exception):
@@ -41,6 +57,9 @@ class ApiError(Exception):
         *,
         bookings: list[InTheWay] | None = None,
         total: int | None = None,
+        feature: str | None = None,
+        limit: int | None = None,
+        key: str | None = None,
         headers: dict[str, str] | None = None,
     ) -> None:
         self.status_code = status_code
@@ -50,3 +69,6 @@ class ApiError(Exception):
         self.weekday = weekday
         self.bookings = bookings
         self.total = total
+        self.feature = feature
+        self.limit = limit
+        self.key = key

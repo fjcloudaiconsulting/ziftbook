@@ -4,6 +4,8 @@
 // outcome mapping, day-part grouping and the availability window.
 import type { StripeElementsOptionsMode } from "@stripe/stripe-js";
 
+import type { BookingsCreateData } from "@/api-client";
+
 import { addDays, slotsByDay } from "./booking-link.ts";
 
 /** Cancellation terms once a slot is picked: free up to `freeUntil`, or already inside that
@@ -129,11 +131,27 @@ export function bookingBody(form: BookingForm): BookingBody {
   };
 }
 
+/** ZIF-102: the query of the booking POST, the currency the page showed the price in. The API
+ * refuses the booking (409 currency_changed) when the business's currency changed since. A query
+ * parameter, never a body key, so either release of the API reads the request during a deploy. */
+export function bookingQuery(shown: { currency: string }): NonNullable<BookingsCreateData["query"]> {
+  // The page's own price: the API sent this currency, from its list.
+  return { shown_currency: shown.currency as NonNullable<BookingsCreateData["query"]>["shown_currency"] };
+}
+
+/** ZIF-102: the service a step holds, with the price the reloaded page now shows when only its
+ * currency changed under it (the owner changed the business's currency): the page then shows, and
+ * sends, the new currency. Otherwise the held service, unchanged. */
+export function repriced<S extends { price: { currency: string } }>(held: S, live: { price: S["price"] } | undefined): S {
+  return live && live.price.currency !== held.price.currency ? { ...held, price: live.price } : held;
+}
+
 export type AnswerOutcome =
   | { kind: "done" }
   | { kind: "slotTaken" }
   | { kind: "serviceGone" }
   | { kind: "policyChanged" }
+  | { kind: "pricesChanged" }
   | { kind: "fieldErrors" }
   | { kind: "phoneInvalid" }
   | { kind: "messageInvalid" }
@@ -153,6 +171,7 @@ const POLICY_CHANGED_CODES = new Set(["unknown_policy_version", "purpose_not_in_
 export function answerState(answer: { status: number; code?: string }, widget: boolean): AnswerOutcome {
   if (answer.status === 201 || answer.status === 202) return { kind: "done" };
   if (answer.status === 409 && answer.code && SLOT_TAKEN_CODES.has(answer.code)) return { kind: "slotTaken" };
+  if (answer.status === 409 && answer.code === "currency_changed") return { kind: "pricesChanged" };
   if (answer.status === 404) return { kind: "serviceGone" };
   if (answer.status === 422 && answer.code && POLICY_CHANGED_CODES.has(answer.code)) return { kind: "policyChanged" };
   if (answer.status === 422 && (answer.code === "payment_required" || answer.code === "payment_not_offered")) return { kind: "paymentChanged" };
@@ -341,6 +360,30 @@ export function elementsOptions(
   if (choice === "pay") return { mode: "payment", amount: price.amount_minor, currency, captureMethod: "automatic" };
   if (checkWith === "setup") return { mode: "setup", currency, allowedPaymentMethodTypes: ["card"] };
   return { mode: "payment", amount: price.amount_minor, currency, captureMethod: "manual", allowedPaymentMethodTypes: ["card"] };
+}
+
+/** ZIF-62: what the service's payment step offers. `single`: a deposit or a prepaid service takes Pay
+ * now only (no card check); `due`: what Pay now charges (the deposit, or the whole price); `rest`:
+ * what a deposit leaves to pay at the appointment, else null. The server computes `payment_due`; a
+ * page without one (no step) falls back to the price. */
+type Money = { amount_minor: number; currency: string };
+export function payOffer(service: { price: Money; payment_rule?: string | null; payment_due?: Money | null }): { single: boolean; due: Money; rest: Money | null } {
+  const due = service.payment_due ?? service.price;
+  const left = service.price.amount_minor - due.amount_minor;
+  return {
+    single: service.payment_rule === "deposit" || service.payment_rule === "prepaid",
+    due,
+    rest: service.payment_rule === "deposit" && left > 0 ? { amount_minor: left, currency: service.price.currency } : null,
+  };
+}
+
+/** The offer the page follows: a booking that exists (waiting for payment, or just paid) keeps the rule
+ * and amount fixed on it when it was made; only a checkout with no booking yet reads the service's. */
+export function bookingOffer(
+  booking: Parameters<typeof payOffer>[0] | null,
+  service: Parameters<typeof payOffer>[0] | null | undefined,
+): ReturnType<typeof payOffer> | null {
+  return booking ? payOffer(booking) : service ? payOffer(service) : null;
 }
 
 const STRIPE = /^(payment_intent|setup_intent|redirect_status)/;

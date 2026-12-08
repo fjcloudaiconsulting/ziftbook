@@ -34,14 +34,29 @@ Action = Literal[
     "admin_sign_in_failed",
     "admin_signed_out",
     "business_read",
+    "business_created",
+    "business_suspended",
+    "business_reactivated",
     "totp_enrolment_issued",
+    "totp_enrolment_attempted",
     "totp_enrolment_failed",
     "totp_enrolled",
+    "second_factor_attempted",
     "second_factor_passed",
     "second_factor_failed",
     "second_factor_locked",
     "second_factor_unlocked",
     "recovery_code_used",
+    "erasure_reapplied",
+    "plan_saved",
+    "plan_archived",
+    "billing_settings_changed",
+    "override_set",
+    "override_removed",
+    "plan_offered",
+    "plan_offer_withdrawn",
+    "plan_granted",
+    "plan_grant_ended",
 ]
 # A write needs a reason: the database refuses one without (platform_audit_events.reason_on_write).
 KIND: dict[Action, Literal["auth", "read", "write"]] = {
@@ -52,14 +67,31 @@ KIND: dict[Action, Literal["auth", "read", "write"]] = {
     "admin_sign_in_failed": "auth",
     "admin_signed_out": "auth",
     "business_read": "read",
+    "business_created": "write",
+    "business_suspended": "write",
+    "business_reactivated": "write",
     "totp_enrolment_issued": "write",
+    "totp_enrolment_attempted": "auth",
     "totp_enrolment_failed": "auth",
     "totp_enrolled": "auth",
+    "second_factor_attempted": "auth",
     "second_factor_passed": "auth",
     "second_factor_failed": "auth",
     "second_factor_locked": "auth",
     "second_factor_unlocked": "auth",
     "recovery_code_used": "auth",
+    # ZIF-58: python -m app.ledger reapply, after a restore; details hold counts only.
+    "erasure_reapplied": "write",
+    # ZIF-78 (app/admin_billing.py): details hold what was set, never personal data.
+    "plan_saved": "write",
+    "plan_archived": "write",
+    "billing_settings_changed": "write",
+    "override_set": "write",
+    "override_removed": "write",
+    "plan_offered": "write",
+    "plan_offer_withdrawn": "write",
+    "plan_granted": "write",
+    "plan_grant_ended": "write",
 }
 
 
@@ -108,13 +140,14 @@ def _reason(value: str) -> str:
     return value
 
 
+# Wipes the factor, its count and the attempts still in flight against it (charges, 0083).
 ISSUE_TICKET = text("""
 INSERT INTO second_factors (user_id, ticket_hash, ticket_expires_at)
 VALUES (:u, sha256(:ticket_proof), now() + interval '1 hour')
 ON CONFLICT (user_id) DO UPDATE SET
   ticket_hash = excluded.ticket_hash, ticket_expires_at = excluded.ticket_expires_at,
   secret_ct = NULL, proof_hash = NULL, confirmed_at = NULL, last_step = 0, failed_attempts = 0,
-  recovery_code_hashes = '{}'
+  recovery_code_hashes = '{}', charges = '{}'
 """)
 
 

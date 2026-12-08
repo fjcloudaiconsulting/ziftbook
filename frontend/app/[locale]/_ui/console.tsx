@@ -1,13 +1,17 @@
 "use client";
 
-import { useTranslations } from "next-intl";
-import { createContext, type Dispatch, type FormEvent, type ReactNode, type SetStateAction, useContext, useEffect, useId, useRef, useState } from "react";
+import { useSearchParams } from "next/navigation";
+import { useLocale, useTranslations } from "next-intl";
+import { createContext, type Dispatch, type FormEvent, type ReactNode, type SetStateAction, useContext, useEffect, Suspense, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
 import {
   accountGiveName,
+  accountSetLocale,
+  billingReadEntitlements,
   bookingApprovalsList,
   type BusinessSettingsOutput,
+  type EntitlementsOut,
   type SessionOut,
   sessionRead,
   sessionSignOut,
@@ -16,11 +20,13 @@ import {
 } from "@/api-client";
 import { Link, usePathname, useRouter } from "@/i18n/navigation";
 import { trimmedName } from "@/lib/account";
-import { allowed, canAnswerRequests, guardedWrite, navFor, needsName, type Role, sectionOf, type Section, stickyHeight, writeOutcome } from "@/lib/console";
+import { bannerFor, featureNotice } from "@/lib/billing";
+import { allowed, canAnswerRequests, dateLocale, guardedWrite, navFor, needsName, type Role, sectionOf, type Section, stickyHeight, writeOutcome } from "@/lib/console";
+import { forgetPick, type Locale, pickedHere, resolveLocale } from "@/lib/locale";
 import { badgeText } from "@/lib/today";
 import { type AppVersion, versionLabel } from "@/lib/version";
 
-import { LanguageSwitcher } from "./header";
+import { LanguageSwitcher, type OwnLanguage } from "./header";
 import { Banner, FieldError, Heading, JSON_WRITE, NoScript, type Outcome, problem, send, Submit } from "./parts";
 import styles from "./console.module.css";
 import uiStyles from "./ui.module.css";
@@ -28,8 +34,8 @@ import uiStyles from "./ui.module.css";
 export { JSON_WRITE } from "./parts";
 
 // The shell's sticky bars, measured for the scroll padding that keeps keyboard focus clear of them.
-const topbarHeight = stickyHeight("--topbar-height");
-const bottombarHeight = stickyHeight("--bottombar-height");
+const topbarHeight = stickyHeight("--topbar-height"); // i18n-allow: CSS custom property name.
+const bottombarHeight = stickyHeight("--bottombar-height"); // i18n-allow: CSS custom property name.
 
 type ConsoleContextValue = {
   session: SessionOut;
@@ -48,6 +54,11 @@ type ConsoleContextValue = {
    * after it loads and after each answer, so the badge follows what the page shows. */
   pendingCount: number | null;
   setPendingCount: Dispatch<SetStateAction<number | null>>;
+  /** The business's plan and what it allows: undefined while loading, null if the read failed.
+   * A failed read leaves the console usable, with gated controls unavailable. */
+  entitlements: EntitlementsOut | null | undefined;
+  /** Reads the plan again (after Checkout, or when a screen knows it changed). A failed read keeps what is shown. */
+  reloadEntitlements(): Promise<void>;
   /** Where a page's own bottom action bar (the week editor's savebar) renders on phone, so it
    * stacks directly on the tab bar as one element with no gap between them - never a sticky offset
    * computed to line up with a separately-stickied tab bar, which a page nested many levels deep
@@ -59,7 +70,7 @@ const ConsoleContext = createContext<ConsoleContextValue | null>(null);
 
 export function useConsole(): ConsoleContextValue {
   const value = useContext(ConsoleContext);
-  if (!value) throw new Error("useConsole must be used inside Shell");
+  if (!value) throw new Error("useConsole must be used inside Shell"); // i18n-allow: Developer context invariant, never rendered as UI text.
   return value;
 }
 
@@ -233,6 +244,75 @@ export function SignedOutBanner() {
   );
 }
 
+/** The trial, downgrade-grace or grant notice above every page (ZIF-79); one at a time, grace first. */
+function PlanBanner({ entitlements, owner, timeZone, locale }: { entitlements: EntitlementsOut; owner: boolean; timeZone: string; locale: string }) {
+  const t = useTranslations("Console.planBanner");
+  const { kind, days } = bannerFor(entitlements, new Date());
+  if (!kind) return null;
+  const button = `${uiStyles.button} ${uiStyles.primary} ${uiStyles.small}`;
+  return (
+    <div className={styles.content}>
+      <Banner tone="note">
+        {kind === "grace" ? t(owner ? "grace" : "graceWorker", { days }) : null}
+        {kind === "trial" ? t("trial", { days }) : null}
+        {kind === "granted"
+          ? t("granted", { date: new Intl.DateTimeFormat(dateLocale(locale), { dateStyle: "long", timeZone }).format(new Date(entitlements.grant_ends_at!)) })
+          : null}
+        {owner && kind !== "granted" && (
+          <>
+            {" "}
+            <Link href="/settings?tab=plan" className={kind === "grace" ? button : undefined}>
+              {t("choose")}
+            </Link>
+          </>
+        )}
+        {owner && kind === "grace" && (
+          <>
+            {" "}
+            <Link href="/team">{t("keep")}</Link>
+          </>
+        )}
+      </Banner>
+    </div>
+  );
+}
+
+/** A feature's availability beside its controls, including while the plan read is unresolved. */
+export function FeatureNote({ feature }: { feature: string }) {
+  const { entitlements, session } = useConsole();
+  const t = useTranslations("Console.planLimit");
+  const notice = featureNotice(entitlements, feature);
+  if (!notice) return null;
+  if (notice === "unavailable") return <Banner tone="note">{t("unavailable")}</Banner>;
+  return <PlanLimitNote feature={feature} owner={session.role === "owner"} />;
+}
+
+/** A 402 belongs to the tab on which it happened. Inline feature notes stay with their controls. */
+function PlanLimitAlert({ feature, owner }: { feature: string; owner: boolean }) {
+  const query = useSearchParams().toString();
+  const [cameUpOn] = useState(query);
+  return query === cameUpOn ? <PlanLimitNote feature={feature} owner={owner} /> : null;
+}
+
+function PlanLimitNote({ feature, owner }: { feature: string; owner: boolean }) {
+  const t = useTranslations("Console.planLimit");
+  const features = useTranslations("Console.features");
+  // Unknown feature keys still have a readable explanation.
+  const key = feature as "other";
+  const name = features.has(key) ? features(key) : features("other");
+  return (
+    <Banner tone="note">
+      {t(owner ? "owner" : "worker", { feature: name })}
+      {owner && (
+        <>
+          {" "}
+          <Link className={uiStyles.inlineLink} href="/settings?tab=plan">{t("link")}</Link>
+        </>
+      )}
+    </Banner>
+  );
+}
+
 function VersionLine({ version }: { version: AppVersion | null }) {
   return version && <p className={styles.versionLine}>{`${versionLabel(version)} · ${version.revision}`}</p>;
 }
@@ -370,6 +450,7 @@ export function Shell({ children }: { children: ReactNode }) {
   const accountT = useTranslations("Console.account");
   const router = useRouter();
   const pathname = usePathname();
+  const locale = useLocale();
   const [session, setSession] = useState<SessionOut | null>(null);
   const [settings, setSettings] = useState<BusinessSettingsOutput | null>(null);
   const [failure, setFailure] = useState<ReturnType<typeof problem> | null>(null);
@@ -378,6 +459,14 @@ export function Shell({ children }: { children: ReactNode }) {
   const [footerSlot, setFooterSlot] = useState<HTMLDivElement | null>(null);
   const [pendingCount, setPendingCount] = useState<number | null>(null);
   const [version, setVersion] = useState<AppVersion | null>(null);
+  const [entitlements, setEntitlements] = useState<EntitlementsOut | null | undefined>(undefined);
+  // The feature a 402 plan_limit named on this page, for the upgrade message; a new page starts clean.
+  const [planLimit, setPlanLimit] = useState<{ feature: string; n: number } | null>(null);
+  const [planLimitPath, setPlanLimitPath] = useState(pathname);
+  if (pathname !== planLimitPath) {
+    setPlanLimitPath(pathname);
+    setPlanLimit(null);
+  }
 
   // Dev-only version line: 404 unless the deployment turns it on; any failure just leaves it out.
   useEffect(() => {
@@ -412,6 +501,9 @@ export function Shell({ children }: { children: ReactNode }) {
           const rows = pending.status === 200 ? pending.data : undefined;
           if (!cancelled && rows) setPendingCount((current) => current ?? rows.length);
         });
+        send(billingReadEntitlements()).then((plan) => {
+          if (!cancelled) setEntitlements(plan.status === 200 && plan.data ? plan.data : null);
+        });
       }
     });
     return () => {
@@ -425,7 +517,41 @@ export function Shell({ children }: { children: ReactNode }) {
     if (session && !allowed(session.role as Role, pathname)) router.replace("/");
   }, [session, pathname, router]);
 
+  // ZIF-102: the console opens in the person's own language, else their browser's, else the
+  // business's (CONTRIBUTING.md, "Which language a person sees"). Nothing renders until it does.
+  // The session is only ever set in the browser, so navigator is there to read.
+  const language = session
+    ? resolveLocale({
+        own: session.locale,
+        signedIn: true,
+        surface: "console",
+        browser: navigator.languages,
+        business: settings?.language,
+        url: locale as Locale,
+        picked: pickedHere(session.user_id),
+      })
+    : locale;
+  useEffect(() => {
+    if (language !== locale) router.replace(`${pathname}${window.location.search}`, { locale: language });
+  }, [language, locale, pathname, router]);
+
+  async function reloadEntitlements() {
+    const outcome = await send(billingReadEntitlements());
+    if (outcome.status === 200 && outcome.data) setEntitlements(outcome.data);
+    else setEntitlements((current) => current ?? null);
+  }
+
+  /** Every answer passes here, so a 402 plan_limit gets its upgrade message wherever it comes from. */
   async function call<T>(
+    request: () => Promise<{ data?: T; error?: unknown; response?: Response }>,
+    options?: { write?: boolean },
+  ): Promise<Outcome<T>> {
+    const outcome = await run(request, options);
+    if (outcome.status === 402 && outcome.code === "plan_limit") setPlanLimit((current) => ({ feature: outcome.feature ?? "other", n: (current?.n ?? 0) + 1 }));
+    return outcome;
+  }
+
+  async function run<T>(
     request: () => Promise<{ data?: T; error?: unknown; response?: Response }>,
     options?: { write?: boolean },
   ): Promise<Outcome<T>> {
@@ -462,16 +588,37 @@ export function Shell({ children }: { children: ReactNode }) {
       return;
     }
     setSession(named);
-    if (outcome.status === 200 && outcome.data) setSettings(outcome.data);
-    else setFailure(problem(outcome));
+    if (outcome.status === 200 && outcome.data) {
+      setSettings(outcome.data);
+      void reloadEntitlements();
+    } else setFailure(problem(outcome));
   }
 
   async function onSignOut(everywhere: boolean) {
     const outcome = await send(everywhere ? sessionSignOutEverywhere(JSON_WRITE) : sessionSignOut(JSON_WRITE));
     // 401: the session had already ended, which is where signing out leads anyway.
-    if (outcome.status === 204 || outcome.status === 401) router.replace("/sign-in");
-    else setSignOutFailure(problem(outcome));
+    if (outcome.status === 204 || outcome.status === 401) {
+      forgetPick(); // whoever signs in next gets their own language
+      router.replace("/sign-in");
+    } else setSignOutFailure(problem(outcome));
   }
+
+  /** ZIF-102: the language button saves the person's own language (PUT /api/session/locale). */
+  const ownLanguage: OwnLanguage | undefined = session
+    ? {
+        user: session.user_id,
+        shellMoves: true, // the redirect below moves the page once the saved language changes
+        async save(locale) {
+          const outcome = await call(() => accountSetLocale({ body: { locale } }), { write: true });
+          if (outcome.status !== 200 || !outcome.data) return false;
+          updateSession({ locale: outcome.data.locale });
+          return true;
+        },
+      }
+    : undefined;
+
+  // On its way to the person's own language: nothing in this one.
+  if (language !== locale) return null;
 
   // Before the early return below and before any failure: a nameless person has no settings to wait for.
   if (session && needsName(session.name)) {
@@ -498,10 +645,10 @@ export function Shell({ children }: { children: ReactNode }) {
   const nav = navFor(session.role as Role);
   const current = sectionOf(pathname);
   // The badge counts requests for this person to answer: none for a worker who can't (ZIF-143).
-  const badge = canAnswerRequests(session.role as Role, settings.workers_answer_requests) ? pendingCount : null;
+  const badge = canAnswerRequests(session.role as Role, settings.workers_answer_requests, entitlements) ? pendingCount : null;
 
   return (
-    <ConsoleContext.Provider value={{ session, settings, call, updateSession, updateSettings, pendingCount, setPendingCount, footerSlot }}>
+    <ConsoleContext.Provider value={{ session, settings, call, updateSession, updateSettings, pendingCount, setPendingCount, entitlements, reloadEntitlements, footerSlot }}>
       <div className={styles.shell}>
         <header ref={topbarHeight} className={styles.topbar}>
           <span className={styles.brand}>
@@ -511,7 +658,7 @@ export function Shell({ children }: { children: ReactNode }) {
             <span className={styles.bizName}>{session.business_name}</span>
           </span>
           <div className={styles.topbarActions}>
-            <LanguageSwitcher />
+            <LanguageSwitcher own={ownLanguage} />
             <button className={styles.iconButton} type="button" popoverTarget="account" aria-label={accountT("menu")}>
               <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18">
                 <circle cx="12" cy="9" r="3.5" fill="none" stroke="currentColor" strokeWidth="1.8" />
@@ -528,6 +675,8 @@ export function Shell({ children }: { children: ReactNode }) {
           </div>
         )}
 
+        {entitlements && <PlanBanner entitlements={entitlements} owner={session.role === "owner"} timeZone={settings.timezone} locale={locale} />}
+
         <div className={styles.body}>
           <nav className={styles.sidebar} aria-label={navT("sections")}>
             {nav.sidebar.map((section) => (
@@ -537,7 +686,14 @@ export function Shell({ children }: { children: ReactNode }) {
           </nav>
 
           <main id="content" className={styles.content}>
-            <div className={styles.col}>{children}</div>
+            <div className={styles.col}>
+              {planLimit && (
+                <Suspense key={planLimit.n} fallback={null}>
+                  <PlanLimitAlert feature={planLimit.feature} owner={session.role === "owner"} />
+                </Suspense>
+              )}
+              {children}
+            </div>
           </main>
         </div>
 

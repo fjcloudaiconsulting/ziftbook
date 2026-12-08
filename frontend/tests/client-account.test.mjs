@@ -59,6 +59,8 @@ describe("account sign-in", () => {
   test("the rest", () => {
     assert.equal(accountSignInOutcome(200, undefined, true), "ok");
     assert.equal(accountSignInOutcome(403, "turnstile_failed", true), "error");
+    assert.equal(accountSignInOutcome(403, "business_suspended", true), "error");
+    assert.equal(accountSignInOutcome(403, "place_paused", true), "error");
     assert.equal(accountSignInOutcome(503, "busy", true), "error");
   });
 });

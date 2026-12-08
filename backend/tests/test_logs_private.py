@@ -5,28 +5,50 @@ name, business or service name, IP address, user agent, request body, query stri
 """
 
 import asyncio
+import base64
 import hashlib
 import json
+import logging
+import uuid
 from collections.abc import Callable, Iterator
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 import pytest
 from fastapi import FastAPI
+from mypy_boto3_s3 import S3Client
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from opentelemetry.sdk.trace import ReadableSpan
 from sqlalchemy import Engine, text
 
-from app import auth, bookings, clients, payments
+from app import (
+    admin_auth,
+    auth,
+    bookings,
+    clients,
+    csp_reports,
+    erasure_holds,
+    google_calendar_gateway,
+    ledger,
+    logs,
+    payments,
+    photos,
+    retention,
+    storage,
+    totp,
+)
+from app import worker as worker_module
+from app.config import MailSettings
 from app.db import tenant_context
-from app.jobs import run_once
-from app.mail import render
+from app.jobs import Job, run_once
+from app.mail import render, send_booking
 from app.main import create_app
 from app.worker import KINDS
 from tests.conftest import (
     People,
     add_password,
+    add_user,
     email_of,
     fresh_email,
     jobs_as_the_worker,
@@ -36,12 +58,19 @@ from tests.conftest import (
     new_client,
     put_settings,
     save_setting,
+    sent_to,
     signed_in,
     token_in,
+    upload,
 )
 from tests.stripe_fake import FakeGateway
 from tests.test_booking_payments_api import make_shop, resume, run, sync
 from tests.test_bookings_api import post_booking, sign_in_as
+from tests.test_erased_client_reads import erase_in
+from tests.test_erasure_holds import erase_announcing
+from tests.test_erasure_ledger import ledger_store
+from tests.test_photo_isolation import PROBE, probe
+from tests.test_second_factor_db import issue_ticket
 from tests.test_working_hours import seed
 
 UA = {"User-Agent": "zif-never-log-agent/7"}
@@ -202,6 +231,21 @@ def test_no_personal_data_ever_reaches_a_log(
     owner.headers.update(UA)
     # published too: step 6c below hits the public availability route (ZIF-145 gate).
     assert put_settings(owner, {"timezone": timezone, "published": True}).status_code == 200
+    # 4b: ZIF-232, a typed contact email (it waits for its inbox to confirm it).
+    contact = "zzyzx-contact@example.net"
+    secret(contact)
+    assert put_settings(owner, {"contact_email": contact}).status_code == 200
+    # 4c: a new link for it, the worker's send (the first job finds its request replaced) and the
+    # confirm, with a dead link first.
+    assert owner.post("/api/settings/contact-email/confirmation", json={}).status_code == 200
+    assert owner.get("/api/settings/contact-email").status_code == 200
+    contact_token = token_in(mailed(contact))
+    token_secret(contact_token)
+    token_secret(contact_token.partition(".")[2])
+    linked = client_for(app)
+    assert linked.post("/api/contact-email/confirm", json={"token": "x.y"}).status_code == 400
+    confirmed = linked.post("/api/contact-email/confirm", json={"token": contact_token})
+    assert confirmed.status_code == 204
 
     # 5: PATCH /api/members/{id} role change, as the owner.
     target = member_id(people.a, people.only_a)
@@ -420,6 +464,143 @@ def test_no_personal_data_ever_reaches_a_log(
     assert paused.status_code == 429
     run_jobs_once()
 
+    # 6k (ZIF-58): the booker's client is erased as the erase route will erase it (its confirmed
+    # booking cancelled by the owner first, then the erase function), and the console reads around
+    # it.
+    with tenant_context(people.a) as session:
+        gone = session.scalar(
+            text("SELECT client_id FROM bookings WHERE id = :id"), {"id": booked.json()["id"]}
+        )
+    cancelled = owner.patch(
+        f"/api/bookings/{booked.json()['id']}", json={"status": "cancelled_by_merchant"}
+    )
+    assert cancelled.status_code == 200
+    run_jobs_once()
+    with migrate_tenant_context(migrate_engine, people.a) as conn:
+        erase_in(conn, gone)
+    assert str(gone) not in [c["id"] for c in owner.get("/api/clients").json()]
+    assert owner.patch(f"/api/clients/{gone}", json={"client_note": client_note}).status_code == 404
+    assert (
+        owner.post(
+            f"/api/clients/{gone}/consents",
+            json={"policy_version": "2026-09-01", "purposes": {"sms": True}},
+        ).status_code
+        == 404
+    )
+    rebooked = owner.post(
+        "/api/bookings",
+        json={
+            "service_id": created.json()["id"],
+            "member_id": str(target),
+            "client_id": str(gone),
+            "starts_at": slots[1],
+        },
+    )
+    assert rebooked.status_code == 422
+    assert owner.get("/api/bookings/pending").status_code == 200
+    agenda = owner.get("/api/bookings", params={"from": slots[0], "to": slots[-1]})
+    assert agenda.status_code == 200
+    assert owner.get(f"/api/bookings/{booked.json()['id']}").json()["client_erased"] is True
+    team_mail = {"booking_id": booked.json()["id"], "template": "booking_new"}
+    send_booking(
+        Job(uuid.uuid4(), "email.booking", people.a, {**team_mail, "user_id": str(people.both)})
+    )
+
+    # 6l (ZIF-58): the 6d client, with its notes and consent, is erased by erase_client as the
+    # owner's live session, the database half of the erase route.
+    with tenant_context(people.a) as session:
+        session.execute(bookings.LOCK, {"key": bookings.LOCK_KEY})
+        assert session.scalar(
+            text("SELECT erase_client(:h, :id)"),
+            {"h": auth.hash_token(owner.cookies[auth.COOKIE]), "id": client_id},
+        )
+    assert client_id not in [c["id"] for c in owner.get("/api/clients").json()]
+
+    # 6m (ZIF-58): a client erased by its owner, its booking still to come cancelled by the
+    # erasure, keeps a contact hold. Its cancellation and a failed refund are mailed through the
+    # hold; then the hold, found two days past its purge date, is purged by the backstop job and
+    # the sweep, with the ERROR that says so.
+    held_email = fresh_email()
+    held_name = "Held Client Zqh-4"
+    secret(held_email)
+    secret(held_name)
+    held_booking = owner.post(
+        "/api/bookings",
+        json={
+            "service_id": created.json()["id"],
+            "member_id": str(target),
+            "new_client": {"name": held_name, "email": held_email},
+            "starts_at": slots[1],
+        },
+    )
+    assert held_booking.status_code == 201, held_booking.text
+    held_id = held_booking.json()["id"]
+    with tenant_context(people.a) as session:
+        held_client = session.scalar(
+            text("SELECT client_id FROM bookings WHERE id = :id"), {"id": held_id}
+        )
+    erase_announcing(migrate_engine, people, held_client)
+    with tenant_context(people.a) as session:
+        session.execute(bookings.LOCK, {"key": bookings.LOCK_KEY})
+        bookings.email(session, people.a, held_id, "booking_cancelled", merchant=True)
+        told = session.scalar(
+            payments.TELL_REFUND_FAILED,
+            {
+                "booking_id": held_id,
+                "refund_id": None,
+                "details": json.dumps({"amount_minor": 1000, "refund": None}),
+            },
+        )
+        payments._mail_refund_failed(session, people.a, held_id, told)
+    run_jobs_once()  # the two emails, through the hold
+    assert len(sent_to(held_email)) == 2
+    with tenant_context(people.a) as session:
+        erasure_holds.enqueue_purge(
+            session, people.a, held_client, datetime.now().astimezone() - timedelta(days=32)
+        )
+    with migrate_tenant_context(migrate_engine, people.a) as conn:
+        conn.execute(
+            text(
+                "UPDATE client_erasure_holds SET purge_after = now() - interval '2 days',"
+                " created_at = now() - interval '32 days' WHERE client_id = :c"
+            ),
+            {"c": held_client},
+        )
+    run_jobs_once()  # the overdue backstop purge
+    with jobs_as_the_worker():
+        erasure_holds.sweep()
+
+    # 6n (ZIF-58): the ledger. The 6l erasure's entry is written by its job; a client whose
+    # erasure a restore undid (its entry in the ledger, the client back in the database, with
+    # its name, address and notes) is erased again by reapply; backfill queues the worker, which
+    # writes the reapplied tombstone's entry (the core stamped a new time) and skips the rest.
+    restored_name = "Client Restored-4"
+    restored_email = fresh_email()
+    restored_note = "Note Rst-4"
+    for value in (restored_name, restored_email, restored_note):
+        secret(value)
+    restored = owner.post("/api/clients", json={"name": restored_name, "email": restored_email})
+    assert restored.status_code == 201
+    restored_id = uuid.UUID(restored.json()["id"])
+    assert (
+        owner.patch(f"/api/clients/{restored_id}", json={"client_note": restored_note}).status_code
+        == 200
+    )
+    with ledger_store(monkeypatch):
+        with tenant_context(people.a) as session:
+            erased_at = session.scalar(
+                text("SELECT erased_at FROM clients WHERE id = :id"), {"id": client_id}
+            )
+            ledger.enqueue(session, people.a, uuid.UUID(client_id), erased_at)
+        run_jobs_once()
+        lost = ledger.Entry(people.a, restored_id, datetime.now(ZoneInfo("UTC")))
+        storage.ledger_write(lost.key, lost.body())
+        since = (lost.erased_at - timedelta(hours=1)).isoformat()
+        assert ledger.main(["reapply", "--since", since, "--reason", "restore drill"]) == 0
+        assert ledger.main(["backfill", "--since", since]) == 0
+        run_jobs_once()
+    assert str(restored_id) not in [c["id"] for c in owner.get("/api/clients").json()]
+
     # 7: invite flow — send, list, a wrong token, then accept with a brand-new account.
     invite_email = fresh_email()
     invite_password = "Invite-Pw7-55"
@@ -495,6 +676,45 @@ def test_no_personal_data_ever_reaches_a_log(
     forced = client_for(app).post("/api/test/duplicate-email", json={})
     assert forced.status_code == 500
 
+    # 8b (ZIF-234): a platform admin enrols, then sends a wrong code: "totp enrolment failed" and
+    # "second factor failed" carry the user id and the count, never the email, code or secret.
+    admin_id = add_user(migrate_engine)
+    admin_password = "Admin-Zzyzx-Pw-5"
+    secret(email_of(admin_id))
+    secret(admin_password)
+    add_password(migrate_engine, admin_id, admin_password)
+    with migrate_engine.begin() as conn:
+        conn.execute(text("INSERT INTO platform_admins (user_id) VALUES (:u)"), {"u": admin_id})
+    ticket = issue_ticket(admin_id)
+    secret(ticket)
+    console = client_for(app)
+    started_admin = console.post(
+        "/api/admin/session", json={"email": email_of(admin_id), "password": admin_password}
+    )
+    assert started_admin.status_code == 200
+    admin_cookie = console.cookies[admin_auth.ADMIN_COOKIE]
+    secret(admin_cookie)
+    secret(hashlib.sha256(admin_cookie.encode()).hexdigest())
+    begun = console.post("/api/admin/totp/enrolment", json={"ticket": ticket})
+    assert begun.status_code == 200
+    totp_secret = base64.b32decode(begun.json()["secret"])
+    secret(begun.json()["secret"])
+    secret(totp_secret.hex())
+    now_step = int(datetime.now().timestamp()) // totp.STEP
+    taken = {totp.code(totp_secret, step) for step in range(now_step - 2, now_step + 4)}
+    wrong_code = next(c for c in (f"{i:06d}" for i in range(1_000_000)) if c not in taken)
+    secret(f'"{wrong_code}"')
+    refused_setup = console.post("/api/admin/totp/enrolment/confirm", json={"code": wrong_code})
+    assert refused_setup.status_code == 401
+    confirmed = console.post(
+        "/api/admin/totp/enrolment/confirm", json={"code": totp.code(totp_secret, now_step)}
+    )
+    assert confirmed.status_code == 200
+    for code in confirmed.json()["recovery_codes"]:
+        secret(code)
+    refused_code = console.post("/api/admin/session/second-factor", json={"code": wrong_code})
+    assert refused_code.status_code == 401
+
     # 9: Mailgun refuses a fresh sign-up link, its reply quoting the address; run directly.
     fail_email = fresh_email()
     secret(fail_email)
@@ -515,6 +735,72 @@ def test_no_personal_data_ever_reaches_a_log(
                 """),
                 {"e": fail_email},
             )
+
+    # 10 (ZIF-236): CSP violation reports quoting this run's token, business name, email and the
+    # user agent, in both formats. Only route templates and categories may reach a line.
+    csp_reports.reset()
+    app_url = MailSettings().app_url.rstrip("/")
+    reporter = client_for(app)
+    # The blocked host below carries the token lower-cased, a checkout's URL Stripe's secret.
+    secret(signup_token.lower()[:40])
+    client_secret = "pi_Zzyzx9_secret_" + hashlib.sha256(signup_token.encode()).hexdigest()[:24]
+    secret(client_secret)
+    legacy_report = {
+        "csp-report": {
+            "document-uri": f"{app_url}/en/reset-password?e={sign_up_email}#{signup_token}",
+            "referrer": f"https://hooks.stripe.com/?t={signup_token}",
+            "effective-directive": "script-src-elem",
+            "original-policy": "script-src 'self'",
+            "disposition": "report",
+            "blocked-uri": f"https://{signup_token.lower()[:40]}.example.com/x?e={sign_up_email}",
+            "source-file": f"{app_url}/en/{business_name}?n={signer_name}",
+            "script-sample": f"{signer_name} {sign_up_email}",
+        }
+    }
+    batch_report = [
+        {
+            "type": "csp-violation",
+            "url": f"{app_url}/en/booking#{signup_token}",
+            "user_agent": UA["User-Agent"],
+            "body": {
+                "documentURL": f"{app_url}/en/booking?n={business_name}#{signup_token}",
+                "blockedURL": f"https://{sign_up_email.replace('@', '-')}.test/",
+                "effectiveDirective": "connect-src",
+                "sample": f"{signer_name} {sign_up_email}",
+                "disposition": "enforce",
+            },
+        },
+        {
+            "type": "csp-violation",
+            "url": f"{app_url}/en/{business_name}/book",
+            "body": {
+                "documentURL": f"{app_url}/en/salon-zzyzx/book?service=1&booking=2"
+                f"&payment_intent=pi_Zzyzx9&payment_intent_client_secret={client_secret}"
+                "&redirect_status=succeeded",
+                "blockedURL": f"https://js.stripe.com/v3?secret={client_secret}",
+                "sourceFile": f"{app_url}/en/salon-zzyzx/book?s={client_secret}",
+                "effectiveDirective": "frame-src",
+                "disposition": "report",
+            },
+        },
+    ]
+    for body, media in (
+        (legacy_report, "application/csp-report"),
+        (batch_report, "application/reports+json"),
+    ):
+        reported = reporter.post(
+            "/api/csp-reports", content=json.dumps(body), headers={"content-type": media}
+        )
+        assert reported.status_code == 204
+    assert len([line for line in log_lines() if line["msg"] == "csp violation"]) == 3
+    # The drop line too: a batch past its cap and a cross-site report, written at once.
+    over_cap = batch_report * (csp_reports.MAX_REPORTS + 1)
+    cross_site = {"content-type": "application/reports+json", "sec-fetch-site": "cross-site"}
+    for headers in ({"content-type": "application/reports+json"}, cross_site):
+        reported = reporter.post("/api/csp-reports", content=json.dumps(over_cap), headers=headers)
+        assert reported.status_code == 204
+    csp_reports.flush_drops_now()
+    assert [line for line in log_lines() if line["msg"] == "csp reports dropped"]
 
     dumped = json.dumps(log_lines())
     for value in never:
@@ -537,10 +823,25 @@ def test_no_personal_data_ever_reaches_a_log(
     assert failed[0]["error"] == "HTTPError"
     sent = {line["template"] for line in lines if line["msg"] == "email sent"}
     assert {"sign_up", "sign_up_registered", "password_reset", "invite"} <= sent
+    assert {"contact_email_confirm", "contact_email_changed"} <= sent
     assert {"booking_received", "booking_request", "booking_confirmed", "booking_declined"} <= sent
     assert "booking_flood" in sent
+    assert {"booking_cancelled", "booking_refund_failed"} <= sent
+    late = [line for line in lines if line["msg"] == "contact hold purged late"]
+    assert [(line["level"], line["client_id"]) for line in late] == [("ERROR", str(held_client))]
+    ledgered = {line["msg"] for line in lines} & {
+        "erasure ledgered",
+        "erasures reapplied",
+        "ledger backfill queued",
+    }
+    assert len(ledgered) == 3
     flood = [line for line in lines if line["msg"] == "booking flood"]
     assert [(line["level"], line["tenant_id"]) for line in flood] == [("WARNING", str(people.a))]
+    for msg in ("totp enrolment failed", "second factor failed"):
+        failed_codes = [line for line in lines if line["msg"] == msg]
+        assert [(line["level"], line["user_id"], line["failures"]) for line in failed_codes] == [
+            ("WARNING", str(admin_id), 1)
+        ], msg
     email_failed = [line for line in lines if line["msg"] == "email failed"]
     assert [(line["template"], line["error"]) for line in email_failed] == [
         ("sign_up", "HTTPError")
@@ -618,3 +919,168 @@ def test_the_account_routes_log_no_personal_data(
     assert any(line["msg"] == "access" for line in log_lines())
     for value in never:
         assert value not in dumped, value
+
+
+@pytest.fixture
+def sql_logging(monkeypatch: pytest.MonkeyPatch) -> None:
+    """ZIF_LOG_SQL on, before log_lines configures logging: statements reach the log too."""
+    monkeypatch.setenv("ZIF_LOG_SQL", "true")
+
+
+# ZIF-235 (build review, security #7): the retention flows at DEBUG with SQL logging: a sweep that
+# deletes rows holding addresses, browsers and a hashed email, a held sweep with an invalid hold
+# value, and a worker iteration whose sweep fails (as the app role, which may not call it). Their
+# lines carry counts, booleans, the hold value and error classes, never what the rows held.
+def test_the_retention_sweep_never_logs_what_it_deletes(
+    people: People,
+    app_engine: Engine,
+    superuser: Engine,
+    audit_marker: str,
+    sql_logging: None,
+    log_lines: Callable[[], list[dict[str, Any]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    address, agent = "2001:db8:5ec:7e7::9", "zif-retention-never-log/3"
+    email_hash = hashlib.sha256(fresh_email().encode()).hexdigest()
+    never = [address, "192.0.2.199", agent, email_hash]
+    with app_engine.begin() as conn:
+        conn.execute(
+            text("""
+            INSERT INTO rate_limits (key, window_start, hits) VALUES
+              ('test-retention-log:ip:' || :a, now() - interval '3 days', 1),
+              ('test-retention-log:email:' || :e, now() - interval '3 days', 1)
+            """),
+            {"a": address, "e": email_hash},
+        )
+    with tenant_context(people.a) as session:
+        token = auth.create(session, people.only_a, ip=address, user_agent=agent)
+    never.append(token)
+    with app_engine.begin() as conn:
+        conn.execute(
+            text("UPDATE sessions SET expires_at = now() - interval '2 hours' WHERE id_hash = :h"),
+            {"h": auth.hash_token(token)},
+        )
+    with superuser.begin() as conn:
+        conn.execute(
+            text("""
+            INSERT INTO audit_events (action, target, ip, user_agent, created_at)
+            VALUES ('sign_in_failed', :t, '192.0.2.199', :ua, now() - interval '40 days')
+            """),
+            {"t": f"{audit_marker}:old", "ua": agent},
+        )
+
+    # The seeding above runs on test engines that log their parameters: only what follows counts.
+    seeded = len(log_lines())
+    with jobs_as_the_worker():
+        retention.sweep()
+        retention.sweep(hold=retention.parse_hold("0", datetime.now().date()))
+    direct = log_lines()[seeded:]
+
+    # A worker iteration as ziftbook_app: the sweep fails (42501) and the invalid hold errs.
+    monkeypatch.setattr(worker_module, "POLL_SECONDS", 0.05)
+    monkeypatch.setattr(bookings, "sweep", lambda: 0)
+
+    async def one_iteration() -> None:
+        stop = asyncio.Event()
+        hold = retention.parse_hold("0", datetime.now().date())
+        task = asyncio.create_task(worker_module.work({}, None, stop, hold))
+        await asyncio.sleep(0.5)
+        stop.set()
+        await asyncio.wait_for(task, 5)
+
+    asyncio.run(one_iteration())
+
+    lines = log_lines()[seeded:]
+    dumped = json.dumps(lines)
+    for value in never:
+        assert value not in dumped, value
+    # ZIF-286: the timed worker window may log "retention swept" too; count only the direct two.
+    swept = [line for line in direct if line["msg"] == "retention swept"]
+    assert len(swept) == 2 and swept[1]["hold_until"] == "0"
+    failed = [line for line in lines if line["msg"] == "retention sweep failed"]
+    assert failed and all(line["level"] == "ERROR" and "exc" in line for line in failed)
+    assert any(line["msg"].startswith("retention hold value invalid") for line in lines)
+    assert any(line["logger"] == "sqlalchemy.engine.Engine" for line in lines)  # SQL was logged
+
+
+# ZIF-230 fence. Kills: a failing photo decode logging the upload's bytes, the store's secret or
+# anything personal: its lines carry ids, integers and closed sets only.
+def test_a_failing_photo_decode_logs_ids_only(
+    people: People,
+    app: FastAPI,
+    s3: S3Client,
+    log_lines: Callable[[], list[dict[str, Any]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(photos, "CHILD", PROBE)
+    monkeypatch.setattr(photos, "DECODE_TIMEOUT", 1.0)
+    marker = "zif230-upload-" + uuid.uuid4().hex
+    never = [marker, email_of(people.both), "dev-secret", "testclient"]
+    owner = signed_in(app, people.a, people.both)
+    for mode in ("probe-crash", "probe-sleep", "probe-exit-before:4", "probe-raw"):
+        upload_id = upload(s3, people.a, probe(mode, marker.encode()))
+        assert owner.post(f"/api/photo-uploads/{upload_id}/check", json={}).status_code in (
+            422,
+            503,
+        )
+    lines = log_lines()
+    dumped = json.dumps(lines)
+    for value in never:
+        assert value not in dumped, value
+    decoder = [
+        line
+        for line in lines
+        if line["msg"] in ("photo decoder failed", "photo decoder could not start")
+    ]
+    assert [line["decoder"] for line in decoder] == ["signal", "starved", "import", "protocol"]
+    allowed = {"decoder", "upload_id", "cpu_ms", "signal", "exit_code", "peak_kb"}
+    for line in decoder:
+        assert set(line) - set(lines[0]) - {"msg"} <= allowed | {"ts", "level", "logger"}
+
+
+@pytest.mark.parametrize("kind", ("json", "text"))
+def test_google_calendar_logs_allow_only_outcome_fields(kind: Literal["json", "text"]) -> None:
+    sentinel = "private-google-calendar-zzyzx"
+    logger = logging.getLogger(google_calendar_gateway.__name__)
+    record = logger.makeRecord(
+        logger.name,
+        logging.INFO,
+        __file__,
+        0,
+        "unsafe message %s",
+        (sentinel,),
+        (ValueError, ValueError(sentinel), None),
+        extra={
+            "op": google_calendar_gateway.Operation.EXCHANGE,
+            "outcome": google_calendar_gateway.Outcome.INVALID_IDENTITY,
+            "status_class": google_calendar_gateway.StatusClass.SUCCESS,
+            "duration_ms": 12,
+            "body": sentinel,
+            "token": sentinel,
+            "query": sentinel,
+        },
+    )
+    record.context = {"user": sentinel}
+    line = logs.Formatter(kind).format(record)
+    assert sentinel not in line
+    if kind == "json":
+        payload = json.loads(line)
+        assert set(payload) == {
+            "ts",
+            "level",
+            "logger",
+            "msg",
+            "op",
+            "outcome",
+            "status_class",
+            "duration_ms",
+        }
+        assert payload["msg"] == "google calendar gateway"
+        assert payload["op"] == "exchange_code"
+        assert payload["outcome"] == "invalid_identity"
+        assert payload["status_class"] == "2xx"
+        assert payload["duration_ms"] == 12
+    else:
+        assert line.endswith(
+            "op=exchange_code outcome=invalid_identity status_class=2xx duration_ms=12"
+        )

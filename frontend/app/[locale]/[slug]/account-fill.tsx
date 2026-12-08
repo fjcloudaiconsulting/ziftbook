@@ -10,7 +10,7 @@ import { AccountSignIn } from "../_ui/account-sign-in";
 import styles from "../_ui/ui.module.css";
 import { CloseIcon, OkCircleIcon, PersonIcon } from "./icons";
 
-type T = ReturnType<typeof useTranslations>;
+type T = ReturnType<typeof useTranslations<"BookingPage">>;
 
 /**
  * ZIF-146: the checkout's offer to fill in the details from a ziftbook account. It takes nothing the person typed:

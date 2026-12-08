@@ -59,6 +59,15 @@ INVITES_ACCEPTED = _meter.create_counter("ziftbook.invite.accepted", unit="{invi
 BOOKINGS_CREATED = _meter.create_counter("ziftbook.booking.created", unit="{booking}")
 STRIPE_WEBHOOKS = _meter.create_counter("ziftbook.stripe.webhooks", unit="{event}")
 PAYMENT_OUTCOMES = _meter.create_counter("ziftbook.payment.outcomes", unit="{payment}")
+# ZIF-236: three attributes, the directive, disposition and blocked category, each from
+# csp_reports.CLOSED_VALUES; at most csp_reports.MAX_SERIES series a process, then one overflow
+# series (csp_reports._record). The page, source and format stay in the log line.
+CSP_VIOLATIONS = _meter.create_counter("ziftbook.csp.violations", unit="{violation}")
+# ZIF-264: hit() calls refused by the per-address cap, by limiter.tier: "address" (its IPv4 or
+# IPv6 /64 was full) or "network" (its /48 was). Never the address.
+LIMITER_AT_CAP = _meter.create_counter("ziftbook.limiter.at_cap", unit="{call}")
+# photo.outcome: photos.OUTCOMES (ZIF-230).
+PHOTO_DECODES = _meter.create_counter("ziftbook.photo.decodes", unit="{decode}")
 
 _configured = False
 

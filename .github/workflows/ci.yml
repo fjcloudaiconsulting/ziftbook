@@ -33,7 +33,7 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
       - name: Set up Node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc
       - name: Pick the jobs this change can affect
@@ -65,19 +65,22 @@ jobs:
     needs: changes
     if: needs.changes.outputs.repo != 'false'
     runs-on: ubuntu-latest
+    # Seconds of work: a script that hangs fails here, not after the 6-hour default.
+    timeout-minutes: 10
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Set up Node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc
       - name: Test the commit-msg hook
         run: sh .githooks/commit-msg.test.sh
       - name: Run repo script tests
-        run: node --test "scripts/*.test.mjs"
+        shell: bash
+        run: node --test "scripts/*.test.mjs" 2>&1 | tee "$RUNNER_TEMP/scripts.log" && scripts/fail-on-warnings.sh "$RUNNER_TEMP/scripts.log"
       - name: Check message catalogs
         run: node scripts/check-catalogs.mjs
       - name: Check env names
@@ -93,17 +96,50 @@ jobs:
       - name: No Docker Hub images
         uses: fjcloudaiconsulting/.github/actions/no-docker-hub@v1
 
-  api:
-    name: Backend Tests
+  api-lint:
+    name: Backend Lint
     needs: changes
     if: needs.changes.outputs.backend != 'false'
     runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: backend
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # uv version from backend/.tool-versions (uv line only), Python from backend/.python-version.
+      - name: Install backend dependencies
+        uses: fjcloudaiconsulting/.github/actions/uv-sync@v1
+      - name: Lint backend
+        run: uv run ruff check .
+      - name: Check backend format
+        run: uv run ruff format --check .
+      - name: Type-check backend
+        run: uv run mypy app tests migrations scripts
+
+  # ZIF-295: the suite runs in 8 shards, each on its own runner and Postgres, balanced by the recorded test times in
+  # backend/.test_durations (pytest-split). A test missing from that file counts as the average, so a stale file only
+  # unbalances the shards, never skips a test. Refresh with `uv run pytest -n 4 --store-durations --clean-durations`.
+  api:
+    name: ${{ matrix.group == 0 && 'Backend Serial Safety' || format('Backend Tests ({0}/8)', matrix.group) }}
+    needs: changes
+    if: needs.changes.outputs.backend != 'false'
+    runs-on: ubuntu-latest
+    strategy:
+      # One failing shard still lets the others finish, so a run shows every failure at once.
+      fail-fast: false
+      matrix:
+        group: [1, 2, 3, 4, 5, 6, 7, 8]
+        include:
+          - group: 0
+    defaults:
+      run:
+        working-directory: backend
     services:
       postgres:
-        image: mirror.gcr.io/library/postgres:18@sha256:edb0c08dc33befd0262ab3b5cf1c4f3f8cfd8b09e88c05b45adee29d6761ddb6
+        image: mirror.gcr.io/library/postgres:18@sha256:e754b839f447639b7004895f4d8a4bfcb4e9dbe3a1bc035f27f646562a16fd61
         env:
           POSTGRES_USER: ziftbook
           POSTGRES_PASSWORD: ziftbook
@@ -138,18 +174,38 @@ jobs:
           ${{ job.services.postgres.id }}
           psql -v ON_ERROR_STOP=1 -U ziftbook -d ziftbook -f -
           < migrations/bootstrap.sql
-      - name: Lint backend
-        run: uv run ruff check .
-      - name: Check backend format
-        run: uv run ruff format --check .
-      - name: Type-check backend
-        run: uv run mypy app tests migrations scripts
-      # Serial, no -n: the file whose own tests assert the serial path (ZIF-111) still passes
-      # without xdist.
+      # ZIF-284: a vacuum of a table whose grants a migration just changed deadlocks the migration's
+      # next ALTER on it, and failed round-trip tests twice on release commits. This Postgres is
+      # thrown away after the job, so turning autovacuum off costs nothing here.
+      # Only this disposable test service may discard writes on crash, so skip durability work.
+      - name: Configure disposable test database
+        run: |
+          docker exec ${{ job.services.postgres.id }} \
+            psql -v ON_ERROR_STOP=1 -U ziftbook -d ziftbook \
+            -c "ALTER SYSTEM SET autovacuum = off" \
+            -c "ALTER SYSTEM SET fsync = off" \
+            -c "ALTER SYSTEM SET synchronous_commit = off" \
+            -c "ALTER SYSTEM SET full_page_writes = off" \
+            -c "SELECT pg_reload_conf()"
+          docker exec -i ${{ job.services.postgres.id }} \
+            psql -v ON_ERROR_STOP=1 -U ziftbook -d ziftbook <<'SQL'
+          DO $$
+          BEGIN
+            IF current_setting('autovacuum') <> 'off'
+              OR current_setting('fsync') <> 'off'
+              OR current_setting('synchronous_commit') <> 'off'
+              OR current_setting('full_page_writes') <> 'off' THEN
+              RAISE EXCEPTION 'disposable test database settings did not reload';
+            END IF;
+          END $$;
+          SQL
+      # Exercise the serial path (ZIF-111) once in its own matrix job.
       - name: Run backend tests (serial path)
+        if: matrix.group == 0
         run: uv run pytest -q tests/test_parallel_safety.py
       - name: Run backend tests
-        run: uv run pytest -n auto
+        if: matrix.group != 0
+        run: uv run pytest -n 4 --splits 8 --group ${{ matrix.group }} --splitting-algorithm least_duration --durations=20
 
   # Built once, on the main push, as sha-<7> (pull requests build without pushing). Release only retags these.
   backend-images:
@@ -203,10 +259,21 @@ jobs:
         run: pnpm lint
       - name: Type-check frontend
         run: pnpm typecheck
+      # Next's build cache: faster builds. A missing one also makes next build warn on CI.
+      - name: Restore the Next build cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: frontend/.next/cache
+          key: next-${{ runner.os }}-${{ hashFiles('frontend/pnpm-lock.yaml') }}-${{ hashFiles('frontend/*.ts', 'frontend/app/**', 'frontend/lib/**', 'frontend/i18n/**', 'frontend/messages/**') }}
+          restore-keys: next-${{ runner.os }}-${{ hashFiles('frontend/pnpm-lock.yaml') }}-
+      # ZIF-153: Next's ⚠ lines and Node runtime warnings fail the step (scripts/fail-on-warnings.sh).
+      # bash here runs with pipefail, so a failing build or test fails the step too.
       - name: Build frontend
-        run: pnpm build
+        shell: bash
+        run: pnpm build 2>&1 | tee "$RUNNER_TEMP/build.log" && ../scripts/fail-on-warnings.sh "$RUNNER_TEMP/build.log"
       - name: Run frontend tests
-        run: pnpm test
+        shell: bash
+        run: pnpm test 2>&1 | tee "$RUNNER_TEMP/test.log" && ../scripts/fail-on-warnings.sh "$RUNNER_TEMP/test.log"
 
   landing:
     name: Landing Tests
@@ -222,18 +289,19 @@ jobs:
         with:
           persist-credentials: false
       - name: Set up Node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc
       - name: Run landing tests
-        run: npm test
+        shell: bash
+        run: npm test 2>&1 | tee "$RUNNER_TEMP/landing.log" && ../scripts/fail-on-warnings.sh "$RUNNER_TEMP/landing.log"
 
   # Aggregate checks, the names branch protection requires. Always run; fail unless every gated job passed or was skipped.
   # `changes` is gated too: if it fails, every job after it skips, and skipped alone would read as passing.
   backend-checks:
     name: Backend Checks
     if: always()
-    needs: [changes, repo, api, backend-images]
+    needs: [changes, repo, api-lint, api, backend-images]
     runs-on: ubuntu-latest
     steps:
       - name: Verify every gated job passed

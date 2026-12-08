@@ -7,8 +7,10 @@ import logging
 import re
 import secrets
 import urllib.request
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from email.message import EmailMessage
+from html import escape
 from pathlib import Path
 from string import Template
 from typing import Any, Literal, get_args
@@ -23,10 +25,11 @@ from opentelemetry.trace import SpanKind
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from app import business_settings, limits, passwords, tracing
+from app import business_settings, currencies, enforcement, limits, passwords, tracing
 from app.business_settings import Locale
-from app.config import MailSettings
+from app.config import LOCAL_HOSTS, MailSettings
 from app.db import SessionLocal, tenant_context
+from app.entitlements import entitlements
 from app.jobs import Job
 
 TEMPLATES = Path(__file__).parent / "mail_templates"
@@ -48,18 +51,219 @@ CLIENT_MAIL_PER_RECIPIENT_ANY_HOUR = 30
 logger = logging.getLogger(__name__)
 
 
+# A template body is blocks split by a blank line: "# " opens the heading, "| " lines are the
+# booking card, "> $value" a quoted message, "[Label]($link)" the one button, anything else a
+# paragraph. The structure comes from the file alone: values are filled in after, never parsed.
+_BUTTON = re.compile(r"\[([^\]\n]+)\]\((\$\w+)\)")
+Block = tuple[Literal["heading", "card", "quote", "button", "paragraph"], list[str]]
+
+# The layout's own words: the footer under every email, and the fallback under its button.
+FOOTER = {"en": "Sent by ziftbook", "nl": "Verstuurd door ziftbook", "pt": "Enviado pelo ziftbook"}
+LINK_FALLBACK = {
+    "en": "If the button doesn't work, paste this link into your browser:",
+    "nl": "Werkt de knop niet? Plak deze link in je browser:",
+    "pt": "Se o botão não funcionar, cole este link no seu navegador:",
+}
+
+
+def _parse(template: str, locale: str) -> tuple[str, list[Block]]:
+    if not re.fullmatch(r"[a-z_]+", template):
+        raise ValueError(f"invalid template name {template!r}")
+    subject, *lines = (TEMPLATES / f"{template}.{locale}.txt").read_text().splitlines()
+    blocks: list[Block] = []
+    for chunk in re.split(r"\n\s*\n", "\n".join(lines).strip()):
+        rows = chunk.split("\n")
+        if button := _BUTTON.fullmatch(chunk):
+            blocks.append(("button", [button[1], button[2]]))
+        elif chunk.startswith("# "):
+            blocks.append(("heading", [chunk[2:]]))
+        elif all(row.startswith("| ") for row in rows):
+            blocks.append(("card", [row[2:] for row in rows]))
+        elif chunk.startswith("> "):
+            blocks.append(("quote", [chunk[2:]]))
+        else:
+            blocks.append(("paragraph", rows))
+    # The HTML has one heading and one button, so another count would lose words the text keeps.
+    kinds = [kind for kind, _ in blocks]
+    if kinds.count("heading") != 1:
+        raise ValueError(f"{template}.{locale} needs exactly one heading")
+    if kinds.count("button") > 1:
+        raise ValueError(f"{template}.{locale} has more than one button")
+    return subject, blocks
+
+
+def _text(blocks: list[Block], locale: str, fill: Callable[[str], str]) -> str:
+    """The text part: a card or paragraph line that fills in empty is left out, and so is a block
+    left with nothing; the button is its label and the link on a line of its own."""
+    said: list[str] = []
+    for kind, parts in blocks:
+        if kind == "button":
+            said.append(f"{fill(parts[0])}:\n{fill(parts[1])}")
+        elif kind == "quote":
+            quoted = fill(parts[0])
+            if quoted.strip():
+                said.append(_quoted(quoted))
+        elif lines := [line for line in map(fill, parts) if line.strip()]:
+            said.append("\n".join(lines))
+    return "\n\n".join([*said, FOOTER[locale]]) + "\n"
+
+
 def render(template: str, locale: str, values: dict[str, str] | None = None) -> tuple[str, str]:
     """A template is one text file per locale: the first line is the subject, the rest the body.
 
-    With values, $placeholders in the subject and the body are filled in; a missing one raises.
+    Returns the subject and the text part. With values, $placeholders in the subject and the body
+    are filled in; a missing one raises.
     """
-    if not re.fullmatch(r"[a-z_]+", template):
-        raise ValueError(f"invalid template name {template!r}")
-    lines = (TEMPLATES / f"{template}.{locale}.txt").read_text().splitlines()
-    body = "\n".join(lines[1:]).strip() + "\n"
+    subject, blocks = _parse(template, locale)
     if values is None:
-        return lines[0], body
-    return Template(lines[0]).substitute(values), Template(body).substitute(values)
+        return subject, _text(blocks, locale, lambda part: part)
+    return Template(subject).substitute(values), _text(
+        blocks, locale, lambda part: Template(part).substitute(values)
+    )
+
+
+def compose(template: str, locale: str, values: dict[str, str]) -> tuple[str, str, str]:
+    """The subject, the text part and the HTML part of one email."""
+    subject, body = render(template, locale, values)
+    return subject, body, _html(template, locale, subject, values)
+
+
+# Brand colours from frontend/app/tokens.css, as hex: mail clients know no oklch().
+INK, MUTED, PRIMARY, SURFACE, LINE = "#281816", "#665755", "#b31513", "#f7f2f1", "#e6dbda"
+SANS = "-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif"
+SERIF = "Georgia,'Times New Roman',serif"  # the landing wordmark's own fallback
+
+# Inline styles carry the light design (Gmail drops <style> in places); clients that honour
+# prefers-color-scheme (Apple Mail, iOS, Outlook for Mac) get the dark one from here.
+_HEAD = f"""<style>
+body{{margin:0;padding:0;-webkit-text-size-adjust:100%}}
+a{{color:{PRIMARY}}}
+@media (max-width:520px){{.zb-pad{{padding-left:20px!important;padding-right:20px!important}}
+.zb-outer{{padding:16px 8px!important}}.zb-h1{{font-size:24px!important}}}}
+@media (prefers-color-scheme:dark){{
+.zb-bg{{background:#17100f!important}}.zb-panel{{background:#241a19!important}}
+.zb-card{{background:#2f2322!important;border-color:#423432 #423432 #423432 {PRIMARY}!important}}
+.zb-ink{{color:#f4edeb!important}}.zb-muted{{color:#baaeac!important}}
+.zb-link{{color:#f08f83!important}}.zb-quote{{border-color:#f08f83!important}}}}
+</style>"""
+
+
+def _html(template: str, locale: str, subject: str, values: dict[str, str]) -> str:
+    """The HTML part: a table layout with inline styles, no web fonts and no images. Every value is
+    escaped (client names, messages and business names come from strangers), and so is the file's
+    own text, so nothing a value holds can become markup."""
+    safe = {key: escape(value) for key, value in values.items()}
+    # A deposit's payment card row carries the paid amount and the remaining balance on two lines.
+    if "payment" in safe:
+        safe["payment"] = safe["payment"].replace("\n", "<br>")
+
+    def fill(part: str) -> str:
+        return Template(escape(part)).substitute(safe)
+
+    prose = f"font-family:{SANS};font-size:16px;line-height:1.55;color:{INK}"
+    small = f"font-family:{SANS};font-size:13px;line-height:1.5;color:{MUTED}"
+    _, blocks = _parse(template, locale)
+    heading, preview, body = "", "", []
+    for kind, parts in blocks:
+        if kind == "heading":
+            heading = fill(parts[0])
+        elif kind == "button":
+            link = Template(parts[1]).substitute(values)
+            # https, or http to this machine (development); never whitespace or a control char.
+            local = link.startswith("http://") and urlsplit(link).hostname in LOCAL_HOSTS
+            if not (link.startswith("https://") or local) or not link.isprintable() or " " in link:
+                raise ValueError("a button's link must be an https web address")
+            href = escape(link)
+            body.append(
+                '<table role="presentation" cellpadding="0" cellspacing="0" border="0"'
+                ' style="margin:28px 0 12px"><tr><td style="border-radius:8px"'
+                f' bgcolor="{PRIMARY}"><a href="{href}" style="display:inline-block;'
+                f"background:{PRIMARY};border:14px solid {PRIMARY};border-left-width:28px;"
+                f"border-right-width:28px;border-radius:8px;font-family:{SANS};font-size:16px;"
+                'font-weight:600;line-height:1.2;color:#ffffff;text-decoration:none">'
+                f"{fill(parts[0])}</a></td></tr></table>"
+                f'<p class="zb-muted" style="margin:0 0 24px;{small}">'
+                f"{escape(LINK_FALLBACK[locale])}<br>"
+                f'<a class="zb-link" href="{href}" style="color:{PRIMARY};word-break:break-all">'
+                f"{href}</a></p>"
+            )
+        elif kind == "quote":
+            quoted = fill(parts[0])
+            if quoted.strip():  # the text part's quoting, so both keep the same lines
+                lines = [line[2:] for line in _quoted(quoted).split("\n")]
+                body.append(
+                    f'<p class="zb-ink zb-quote" style="margin:0 0 16px;padding:4px 0 4px 16px;'
+                    f'border-left:3px solid {PRIMARY};{prose};font-style:italic">'
+                    + "<br>".join(lines)
+                    + "</p>"
+                )
+        elif rows := [row for row in map(fill, parts) if row.strip()]:
+            if kind == "card":
+                first, *rest = rows
+                body.append(
+                    '<table role="presentation" width="100%" cellpadding="0" cellspacing="0"'
+                    f' border="0" class="zb-card" style="margin:8px 0 24px;background:{SURFACE};'
+                    f'border:1px solid {LINE};border-left:4px solid {PRIMARY};border-radius:8px">'
+                    '<tr><td style="padding:16px 20px">'
+                    f'<p class="zb-ink" style="margin:0 0 4px;{prose};font-size:17px;'
+                    f'font-weight:600">{first}</p>'
+                    + "".join(
+                        f'<p class="zb-ink" style="margin:0;{prose}">{row}</p>' for row in rest
+                    )
+                    + "</td></tr></table>"
+                )
+            else:
+                preview = preview or " ".join(rows)
+                body.append(
+                    f'<p class="zb-ink" style="margin:0 0 16px;{prose}">'
+                    + "<br>".join(rows)
+                    + "</p>"
+                )
+    # Only a booking email's reader already deals with the business; an invite's is a stranger's.
+    business = safe.get("business") if template.startswith("booking_") else None
+    eyebrow = (
+        f'<p class="zb-muted" style="margin:0 0 8px;{small};font-weight:600;letter-spacing:.02em">'
+        f"{business}</p>"
+        if business
+        else ""
+    )
+    return f"""<!doctype html>
+<html lang="{locale}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="supported-color-schemes" content="light dark">
+<title>{escape(subject)}</title>
+{_HEAD}
+</head>
+<body class="zb-bg" style="margin:0;padding:0;background:{SURFACE}">
+<div style="display:none;max-height:0;overflow:hidden;mso-hide:all">{preview}</div>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" class="zb-bg"
+ style="background:{SURFACE}"><tr><td align="center" class="zb-outer" style="padding:32px 16px">
+<!--[if mso]><table role="presentation" width="560" align="center"><tr><td><![endif]-->
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"
+ style="max-width:560px">
+<tr><td class="zb-pad" style="padding:0 36px 16px">
+<table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr>
+<td width="28" height="28" align="center" bgcolor="{PRIMARY}" style="width:28px;height:28px;
+background:{PRIMARY};border-radius:7px;font-family:{SERIF};font-size:18px;line-height:28px;
+color:#ffffff">z</td>
+<td class="zb-ink" style="padding-left:10px;font-family:{SERIF};font-size:22px;line-height:28px;
+color:{INK}">ziftbook</td></tr></table>
+</td></tr>
+<tr><td class="zb-panel zb-pad" style="background:#ffffff;border-radius:12px;padding:32px 36px">
+{eyebrow}<h1 class="zb-ink zb-h1" style="margin:0 0 20px;font-family:{SERIF};font-size:28px;
+font-weight:400;line-height:1.2;color:{INK}">{heading}</h1>
+{"\n".join(body)}
+</td></tr>
+<tr><td class="zb-pad zb-muted" style="padding:20px 36px;{small}">{escape(FOOTER[locale])}</td></tr>
+</table>
+<!--[if mso]></td></tr></table><![endif]-->
+</td></tr></table>
+</body>
+</html>
+"""
 
 
 class MailNotConfigured(RuntimeError):
@@ -82,15 +286,18 @@ def deliver(
     to: str,
     subject: str,
     body: str,
+    html: str,
     *,
     ics: bytes | None = None,
     reply_to: str | None = None,
 ) -> None:
     """Hand one message for one address to Mailgun (Mailpit in development), and log it by template.
 
-    Click tracking is always off: Mailgun would otherwise rewrite every link through its tracking
-    domain, and most carry a secret. With ics, the message becomes multipart/mixed with the
-    plain-text body first, and a calendar part (text/calendar; method=PUBLISH).
+    Click and open tracking are always off, whatever the domain's own setting: Mailgun would
+    otherwise rewrite every link through its tracking domain (most carry a secret), and put a
+    remote pixel in the HTML part that reports every open, with the reader's IP. The message is
+    multipart/alternative, the plain-text body first and the HTML after it; with ics, that goes
+    inside multipart/mixed with a calendar part (text/calendar; method=PUBLISH) beside it.
 
     The job's id comes from its bound context. Never the address, subject or body, and on failure
     the error's class only, plus the HTTP status when there was one (a 401 is a bad key, a 400 a bad
@@ -99,7 +306,7 @@ def deliver(
     reply_to is where the recipient's reply goes instead of the sending address.
     """
     try:
-        _send(to, subject, body, ics, reply_to)
+        _send(to, subject, body, html, ics, reply_to)
     except Exception as error:
         status = getattr(getattr(error, "response", None), "status_code", None)
         logger.warning(
@@ -114,7 +321,9 @@ def deliver(
     tracing.EMAIL_DELIVERIES.add(1, {"email.template": template, "email.outcome": "sent"})
 
 
-def _send(to: str, subject: str, body: str, ics: bytes | None, reply_to: str | None) -> None:
+def _send(
+    to: str, subject: str, body: str, html: str, ics: bytes | None, reply_to: str | None
+) -> None:
     settings = MailSettings()
     way = transport(settings)
     if way == "off":
@@ -132,6 +341,7 @@ def _send(to: str, subject: str, body: str, ics: bytes | None, reply_to: str | N
         reply_to = passwords.normalise_email(reply_to)
         message["Reply-To"] = reply_to
     message.set_content(body)
+    message.add_alternative(html, subtype="html")
     if ics is not None:
         message.add_attachment(
             ics,
@@ -162,7 +372,7 @@ def _send(to: str, subject: str, body: str, ics: bytes | None, reply_to: str | N
             ) as client:
                 # The MIME as built above, so the calendar part goes out exactly as typed.
                 response = client.mimemessage.create(
-                    data={"to": to, "o:tracking-clicks": "no"},
+                    data={"to": to, "o:tracking-clicks": "no", "o:tracking-opens": "no"},
                     files={"message": ("message.mime", message.as_bytes())},
                     domain=settings.mailgun_domain,
                 )
@@ -177,6 +387,7 @@ def _send(to: str, subject: str, body: str, ics: bytes | None, reply_to: str | N
                 "To": [{"Email": to}],
                 "Subject": subject,
                 "Text": body,
+                "HTML": html,
             }
             if reply_to is not None:
                 payload["ReplyTo"] = [{"Email": reply_to}]
@@ -228,14 +439,14 @@ def send_token(job: Job) -> None:
             return
         if row.registered:
             template, page = REGISTERED[row.purpose]
-            subject, body = render(
+            subject, body, html = compose(
                 template, row.locale, {"sign_in": f"{app_url}/{row.locale}/{page}"}
             )
         else:
             template = row.purpose
             link = f"{app_url}/{row.locale}/{PAGES[row.purpose]}#{token}"
-            subject, body = render(template, row.locale, {"link": link})
-        deliver(template, row.email, subject, body)
+            subject, body, html = compose(template, row.locale, {"link": link})
+        deliver(template, row.email, subject, body, html)
 
 
 def send_invite(job: Job) -> None:
@@ -260,10 +471,62 @@ def send_invite(job: Job) -> None:
         ).first()
         if invite is None:  # revoked, resent (new id) or accepted
             return
-        language = business_settings.read(session).language
+        # The invitee's own language when their account has one (invite_locale, worker-only, 0061),
+        # else the business's.
+        language = (
+            session.scalar(text("SELECT invite_locale(:id)"), {"id": job.payload["invite_id"]})
+            or business_settings.read(session).language
+        )
         link = f"{app_url}/{language}/invite#{job.tenant_id}.{token}"
-        subject, body = render("invite", language, {"link": link, "business": invite.business})
-        deliver("invite", invite.email, subject, body)
+        subject, body, html = compose(
+            "invite", language, {"link": link, "business": invite.business}
+        )
+        deliver("invite", invite.email, subject, body, html)
+
+
+# The confirm page, under a segment no business slug can take (0035's reserved list).
+CONTACT_EMAIL_PAGE = "account/contact-email"
+
+
+def send_contact_email(job: Job) -> None:
+    """The email.contact_email job (ZIF-232): mail the link that confirms a business's contact email
+    to that address. Payload: request_id.
+
+    Runs in the request's business. A changed, resent, cleared or confirmed request has another id
+    or none, so a queued job for the old one sends nothing. Minting and sending share a transaction,
+    as in send_invite: a failed send leaves no hash, and the retry mints a new one. No Reply-To and
+    no outbox row, as for an invite.
+    """
+    if job.tenant_id is None:
+        raise ValueError("email.contact_email needs a tenant")
+    token = secrets.token_urlsafe(32)
+    app_url = MailSettings().app_url.rstrip("/")
+    with tenant_context(job.tenant_id) as session:
+        # The PUT's own rule, again: a row written around it (0088 moved any string) must not reach
+        # a list or a header. Checked before minting, so such a request gets no link at all.
+        email = session.scalar(
+            text("SELECT email FROM contact_email_requests WHERE id = :id"),
+            {"id": job.payload["request_id"]},
+        )
+        if email is None:
+            return
+        try:
+            business_settings.header_address(passwords.normalise_email(email))
+        except ValueError:
+            logger.warning("contact email link skipped", extra={"reason": "invalid_address"})
+            return
+        request = session.execute(
+            text("SELECT email, business FROM mint_contact_email_token(:id, :hash)"),
+            {"id": job.payload["request_id"], "hash": hashlib.sha256(token.encode()).digest()},
+        ).first()
+        if request is None:  # changed, resent, cleared, confirmed, or queued too long ago
+            return
+        language = business_settings.read(session).language
+        link = f"{app_url}/{language}/{CONTACT_EMAIL_PAGE}#{job.tenant_id}.{token}"
+        subject, body, html = compose(
+            "contact_email_confirm", language, {"link": link, "business": request.business}
+        )
+        deliver("contact_email_confirm", request.email, subject, body, html)
 
 
 # The app role may UPDATE only email_outbox's status, sent_at and subject, and never DELETE (0048):
@@ -299,12 +562,32 @@ def _mark_sent(job: Job) -> None:
         )
 
 
+# ZIF-78. Each payload carries the stamp it tells of: the trial's end for a trial's, the
+# over-the-limit mark for the people limit's.
+BILLING_NOTICES = frozenset(
+    {"trial_ending", "trial_ended", "over_limit_started", "over_limit_ending"}
+)
+
+
+def _billing_moved_on(session: Session, template: str, stamp: str) -> bool:
+    found = entitlements(session)
+    at = datetime.fromisoformat(stamp)
+    if template.startswith("trial_"):
+        return found.trial_ends_at != at or session.scalar(enforcement.SUBSCRIBED) is True
+    return found.over_limit_since != at
+
+
 def send(job: Job) -> None:
-    """The email.send job. Payload: recipient_id (a user), template.
+    """The email.send job. Payload: recipient_id (a user), template, and for business_suspended and
+    business_reactivated suspended_at (ISO): the suspension the mail tells of. business_suspended is
+    skipped unless the business is suspended since exactly then (its reason is read from the
+    business, never the payload); business_reactivated is skipped while it is suspended again. The
+    BILLING_NOTICES carry stamp (ISO) instead, and are skipped once the business moved past it.
 
     The address and language come from users, inside the job's tenant: someone who isn't a member of
-    that tenant (any more) gets nothing. Delivery is at least once: a crash between the Mailgun
-    handoff and recording it sends again.
+    that tenant (any more) gets nothing. A template may name the business ($business) and its
+    Settings page ($link). Delivery is at least once: a crash between the Mailgun handoff and
+    recording it sends again.
     """
     if job.tenant_id is None:
         raise ValueError("email.send needs a tenant")
@@ -325,12 +608,39 @@ def send(job: Job) -> None:
             return
         # The person's own language, else their business's.
         locale = recipient.locale or business_settings.read(session).language
-        subject, body = render(payload["template"], locale)
+        tenant = session.execute(
+            text("SELECT name, suspended_at, suspension_reason FROM tenants WHERE id = :id"),
+            {"id": job.tenant_id},
+        ).one()
+        # ZIF-73: the email tells of one suspension, or of its end. A business suspended again with
+        # another reason, or reactivated, has moved on: the older mail is dropped, not sent late.
+        template = payload["template"]
+        if (
+            template == "business_suspended"
+            and tenant.suspended_at != datetime.fromisoformat(payload["suspended_at"])
+        ) or (template == "business_reactivated" and tenant.suspended_at is not None):
+            logger.info("email skipped", extra={"template": template, "reason": "moved_on"})
+            return
+        # ZIF-78: likewise a trial's or the people limit's notice, once the business has a new
+        # trial end or stamp, or (a trial's) subscribed or was given a plan since it was queued.
+        if template in BILLING_NOTICES and _billing_moved_on(session, template, payload["stamp"]):
+            logger.info("email skipped", extra={"template": template, "reason": "moved_on"})
+            return
+        app_url = MailSettings().app_url.rstrip("/")
+        subject, body, html = compose(
+            payload["template"],
+            locale,
+            {
+                "business": tenant.name,
+                "link": f"{app_url}/{locale}/settings",
+                "reason": tenant.suspension_reason or "",
+            },
+        )
         status = _outbox(session, job, payload["recipient_id"], payload["template"], subject)
     if status == "sent":
         return
 
-    deliver(payload["template"], recipient.email, subject, body)
+    deliver(payload["template"], recipient.email, subject, body, html)
     _mark_sent(job)
 
 
@@ -351,31 +661,83 @@ STATUS_FOR = {
     "booking_client_rescheduled": {"confirmed", "pending"},
     # ZIF-57: the team is told when a colleague moves a booking of theirs.
     "booking_moved_team": {"confirmed"},
+    # ZIF-58: a refund Stripe refused or failed, on any ending that refunds (bookings.REFUNDING).
+    "booking_refund_failed": {
+        "declined",
+        "expired",
+        "cancelled_by_merchant",
+        "cancelled_by_client",
+    },
 }
 
 # ZIF-54 D1: the client templates whose $link is the guest booking link, minted here at send time.
 LINKED = frozenset({"booking_received", "booking_confirmed", "booking_reminder"})
 
+# ZIF-58: the only client emails an erased client still gets, at the address and in the locale its
+# erasure kept (client_erasure_holds, which only the worker reads): a booking ended and the money
+# owed, and a refund that failed (sent to no one else: a live client's is the business's to follow
+# up). None carries a manage link. Every other email to an erased client is skipped.
+HOLD_TEMPLATES = frozenset({"booking_cancelled", "booking_expired", "booking_refund_failed"})
+# The reasons of the erasures whose cancellations the client is told of: an owner's erasure and an
+# account deletion (0064's ERASURE_REASONS but erasure_reapplied: after a restore the client was
+# told at the original erasure, so a re-apply never mails again).
+ERASURE_REASONS = ("client_erased", "account_erased")
+# A hold past its purge date is no hold, purged or not; the business named as well as the policy.
+# A cancellation goes through it when the erasure made it, or when it was made before the erasure
+# (the team's, while the client was live, its mail still queued): the person's to hear of. The team
+# cancelling a booking the erasure kept, afterwards, is not what the hold is kept for.
+HOLD = text(f"""
+SELECT h.email, h.locale FROM client_erasure_holds h
+WHERE h.tenant_id = current_setting('app.tenant_id')::uuid AND h.client_id = :id
+  AND h.purge_after > now()
+  AND (:template <> 'booking_cancelled'
+       OR EXISTS (SELECT 1 FROM booking_events e
+                  JOIN clients c ON c.tenant_id = e.tenant_id AND c.id = h.client_id
+                  WHERE e.tenant_id = h.tenant_id AND e.booking_id = :booking
+                    AND e.event = 'cancelled_by_merchant'
+                    AND (e.details ->> 'reason' IN ({", ".join(f"'{r}'" for r in ERASURE_REASONS)})
+                         OR e.created_at < c.erased_at)))
+""")
+# The failure the job announces: its amount, from the event that told it.
+REFUND_FAILED = text("""
+SELECT (e.details ->> 'amount_minor')::int AS amount_minor, b.price_currency AS currency
+FROM booking_events e JOIN bookings b ON b.tenant_id = e.tenant_id AND b.id = e.booking_id
+WHERE e.id = :event AND e.booking_id = :booking AND e.event = 'refund_failed'
+""")
+CONTACT_LINE = {
+    "en": "You can reach them at $email.",
+    "nl": "Het e-mailadres van het bedrijf is $email.",
+    "pt": "O e-mail do negócio é $email.",
+}
+
+# FOR SHARE OF c (ZIF-58): a job that read the client while an erasure was in flight would mint a
+# manage link after the erasure deleted them, and mail what it read before; a link's foreign key
+# takes only KEY SHARE, which the erasure does not block. This waits for the erasure, then re-reads
+# the client (no address, erased) and sends nothing. The job takes no other lock first.
 BOOKING = text("""
 SELECT c.email AS client_email, c.locale AS client_locale,
-       coalesce(b.client_name, c.name) AS client_name, b.client_message,
+       coalesce(b.client_name, c.name) AS client_name, c.erased_at IS NOT NULL AS client_erased,
+       b.client_message,
        t.name AS business, b.client_id, b.status, b.starts_at, b.ends_at, b.expires_at,
        b.service_name, b.reschedule_count, b.decline_message, b.worker_display_name, now() AS now
 FROM bookings b
 JOIN clients c ON c.tenant_id = b.tenant_id AND c.id = b.client_id
 JOIN tenants t ON t.id = b.tenant_id
 WHERE b.id = :id
+FOR SHARE OF c
 """)
 
 # ZIF-158. The booking's checked or paid payment, with the refund percentage its cancel was shown
 # (a client's own cancel stores it on the event).
 PAYMENT_LINE = text("""
 SELECT p.status, p.amount_minor, p.currency, p.stripe_fee_minor,
+       b.payment_rule, b.price_amount_minor - b.payment_due_minor AS remaining_minor,
        left(p.intent_id, 5) = 'seti_' AS setup,
        (SELECT (e.details ->> 'refund_pct')::int FROM booking_events e
         WHERE e.booking_id = p.booking_id AND e.event = 'cancelled_by_client'
         ORDER BY e.id DESC LIMIT 1) AS client_pct
 FROM booking_payments p
+JOIN bookings b ON b.tenant_id = p.tenant_id AND b.id = p.booking_id
 WHERE p.booking_id = :id AND p.status IN ('checked', 'paid')
 """)
 
@@ -414,6 +776,11 @@ PAYMENT_LINES = {
         "nl": "Je hebt $amount betaald.",
         "pt": "Você pagou $amount.",
     },
+    "remaining": {
+        "en": "$amount due at the appointment.",
+        "nl": "$amount te betalen bij de afspraak.",
+        "pt": "$amount a pagar no dia do atendimento.",
+    },
     "refund": {
         "en": "$amount will be refunded to your payment method. "
         "Your bank may take a few days to show it.",
@@ -428,24 +795,41 @@ PAYMENT_LINES = {
         "pt": "A taxa de processamento do pagamento ($amount) não é reembolsada.",
     },
 }
-SYMBOLS = {"EUR": "€", "GBP": "£", "USD": "$"}
+SYMBOLS = {"BRL": "R$", "EUR": "€", "GBP": "£", "USD": "$"}
+
+# Who a booking is with, on the client's card and the team's, worded as the client's booking page
+# words it (frontend/messages).
+WITH = {
+    "en": ("With $name", "With a member of the team"),
+    "nl": ("Bij $name", "Bij iemand van het team"),
+    "pt": ("Com $name", "Com alguém da equipe"),
+}
 
 
 def _money(amount_minor: int, currency: str, locale: str) -> str:
-    """The frontend's Intl.NumberFormat currency format (frontend/lib/money.ts) for the three
-    currencies in SYMBOLS, two decimals. shortcut: use Babel if a zero-decimal currency comes."""
+    """The web app's money format (frontend/lib/money.ts: Intl.NumberFormat, currency style, narrow
+    symbol) for en, nl and pt: the business's currency in the reader's number format, with as many
+    decimals as the currency has minor units (app/currencies.py; KeyError for one not listed). A
+    negative amount carries its minus where Intl puts it: before the sign in en and pt, before the
+    digits in nl."""
+    units = currencies.minor_units(currency)
+    minus = "-" if amount_minor < 0 else ""
+    whole, part = divmod(abs(amount_minor), 10**units)
+    fraction = f"{part:0{units}d}" if units else ""
     symbol = SYMBOLS.get(currency)
-    whole, cents = f"{amount_minor // 100:,}", f"{amount_minor % 100:02d}"
     if locale == "en":
-        return f"{symbol}{whole}.{cents}" if symbol else f"{whole}.{cents} {currency}"
-    digits = f"{whole.replace(',', '.')},{cents}"
-    if symbol == "$":
-        symbol = "US$"  # Intl tells the dollars apart outside en
-    return f"{symbol}\u00a0{digits}" if symbol else f"{digits} {currency}"
+        number = f"{whole:,}" + (f".{fraction}" if units else "")
+        # Intl: a symbol touches the amount; a code stands in its place, then a no-break space.
+        return f"{minus}{symbol}{number}" if symbol else f"{minus}{currency}\u00a0{number}"
+    number = f"{whole:,}".replace(",", ".") + (f",{fraction}" if units else "")
+    # The narrow symbol, as the web shows it: "$", never "US$" (ZIF-102, owner's ruling).
+    if locale == "nl":
+        return f"{symbol or currency}\u00a0{minus}{number}"
+    return f"{minus}{symbol or currency}\u00a0{number}"
 
 
 def _line(key: str, locale: str, amount_minor: int, currency: str) -> str:
-    return "\n\n" + Template(PAYMENT_LINES[key][locale]).substitute(
+    return Template(PAYMENT_LINES[key][locale]).substitute(
         amount=_money(amount_minor, currency, locale)
     )
 
@@ -453,7 +837,7 @@ def _line(key: str, locale: str, amount_minor: int, currency: str) -> str:
 def payment_line(
     session: Session, template: str, booking_id: str, status: str, locale: str, team: bool
 ) -> str:
-    """The sentence about the money that `$payment` fills in, with its blank line, else ""."""
+    """The sentence about the money that `$payment` fills in, else ""."""
     from app import payments  # here: payments pulls in far more than a mail job needs
 
     if template not in ARRIVAL | ENDED:
@@ -465,7 +849,10 @@ def payment_line(
         key = "checked_setup" if paid.setup else paid.status
         if team:
             key = "team_" + key
-        return _line(key, locale, paid.amount_minor, paid.currency)
+        said = _line(key, locale, paid.amount_minor, paid.currency)
+        if paid.status == "paid" and paid.payment_rule == "deposit" and paid.remaining_minor > 0:
+            said += "\n" + _line("remaining", locale, paid.remaining_minor, paid.currency)
+        return said
     if paid.status != "paid":
         return ""
     pct = (paid.client_pct or 0) if status == "cancelled_by_client" else 100
@@ -475,7 +862,7 @@ def payment_line(
     said = _line("refund", locale, due, paid.currency)
     kept = paid.amount_minor * pct // 100 - due
     if kept > 0:  # only with R6's flag on: refund_due deducts nothing otherwise
-        said += " " + _line("fee_kept", locale, kept, paid.currency).strip()
+        said += " " + _line("fee_kept", locale, kept, paid.currency)
     return said
 
 
@@ -608,22 +995,52 @@ def send_booking(job: Job) -> None:
             return
         if template == "booking_reminder" and row.starts_at <= row.now:
             return
+        # ZIF-78: a reminder queued before the plan dropped email_reminders is not sent either.
+        if template == "booking_reminder" and not entitlements(session).flag("email_reminders"):
+            return
 
         user_id = payload.get("user_id")
         role = None  # the merchant recipient's, ZIF-143
+        held = None  # the erased client's contact hold, ZIF-58
         if user_id is None:
             recipient_id = row.client_id
-            if row.client_email is None:  # erased, or merchant-created with no address
-                return
             recipient_email, recipient_locale = row.client_email, row.client_locale
+            if row.client_erased:
+                held = (
+                    session.execute(
+                        HOLD,
+                        {
+                            "id": row.client_id,
+                            "template": template,
+                            "booking": payload["booking_id"],
+                        },
+                    ).first()
+                    if template in HOLD_TEMPLATES
+                    else None
+                )
+                if held is None:  # no longer to be told anything, or not this
+                    if template == "booking_refund_failed":  # money a person may never hear of
+                        logger.info(
+                            "email skipped", extra={"template": template, "reason": "no_hold"}
+                        )
+                    return
+                recipient_email, recipient_locale = held.email, held.locale
+            elif template == "booking_refund_failed":  # through a hold only
+                return
+            if recipient_email is None:  # merchant-created with no address
+                return
         else:
+            # ZIF-58: the team hears nothing more about an erased client's booking; the erasure
+            # tells the owners itself.
+            if row.client_erased:
+                return
             merchant = session.execute(MERCHANT, {"id": user_id}).first()
             if merchant is None:  # RLS and the filter: a live member of THIS tenant only
                 return
             recipient_id = user_id
             recipient_email, recipient_locale, role = merchant.email, merchant.locale, merchant.role
 
-        settings = business_settings.read(session)
+        settings = business_settings.effective(session, business_settings.read(session))
         locale = recipient_locale or settings.language
         zone = settings.timezone
         starts_local = row.starts_at.astimezone(ZoneInfo(zone))
@@ -642,9 +1059,7 @@ def send_booking(job: Job) -> None:
             # Merchant emails keep the console link, never the manage link (D10): a manage link
             # reaching staff is a threat the console link cannot be.
             values["client"] = row.client_name
-            values["message"] = (
-                "" if row.client_message is None else "\n\n" + _quoted(row.client_message)
-            )
+            values["message"] = row.client_message or ""  # the template's "> " block quotes it
             values["link"] = f"{app_url}/{locale}"
             if "previous_starts_at" in payload:
                 previous_local = datetime.fromisoformat(payload["previous_starts_at"]).astimezone(
@@ -652,7 +1067,10 @@ def send_booking(job: Job) -> None:
                 )
                 values["old_date"] = previous_local.strftime(DATE_FORMAT[locale])
                 values["old_time"] = previous_local.strftime("%H:%M")
-        elif template in LINKED:
+        named, team = WITH[locale]
+        name = row.worker_display_name
+        values["with"] = Template(named).substitute(name=name) if name else team
+        if user_id is None and template in LINKED:
             # D1: mint and set values["link"] BEFORE render() (the body needs it), and only insert
             # the hash if _outbox (below) reports 'pending' -- a token minted for a dedupe no-op is
             # dropped unused, never stored.
@@ -687,9 +1105,10 @@ def send_booking(job: Job) -> None:
         if template == "booking_declined" and row.decline_message is not None:
             # ZIF-121: only the file rendered differs. `template` stays booking_declined for
             # STATUS_FOR, the outbox row and the log. The text is a value, never rescanned, and
-            # quoted so a merchant cannot pass their words off as the platform's own footer.
+            # quoted (the template's "> " block) so a merchant cannot pass their words off as the
+            # platform's own footer.
             file = "booking_declined_message"
-            values["message"] = _quoted(row.decline_message)
+            values["message"] = row.decline_message
         if template == "booking_expired":
             # Only the file differs: a payment that landed after the checkout hold never was a
             # booking for the business, so its text must not blame it.
@@ -699,7 +1118,21 @@ def send_booking(job: Job) -> None:
             values["amount"] = _money(paid.amount_minor, paid.currency, locale)
             if payload.get("late"):
                 file = "booking_expired_late"
-        subject, body = render(file, locale, values)
+        if template == "booking_refund_failed":
+            failed = session.execute(
+                REFUND_FAILED, {"event": payload["event_id"], "booking": payload["booking_id"]}
+            ).first()
+            if failed is None:
+                return
+            values["amount"] = _money(failed.amount_minor, failed.currency, locale)
+            values["contact"] = (  # its own paragraph, left out when empty
+                ""
+                if settings.contact_email is None
+                else Template(CONTACT_LINE[locale]).substitute(
+                    email=passwords.normalise_email(settings.contact_email)
+                )
+            )
+        subject, body, html = compose(file, locale, values)
         status = _outbox(session, job, recipient_id, template, subject)
         if status == "pending" and token is not None:
             session.execute(
@@ -711,16 +1144,21 @@ def send_booking(job: Job) -> None:
             )
     if status == "sent":
         return
-    if user_id is None and limits.hit(
-        {
-            limits.email_key(
-                "mail_rcpt", f"{job.tenant_id}|{recipient_email.lower()}"
-            ): CLIENT_MAIL_PER_RECIPIENT_HOUR,
-            limits.email_key(
-                "mail_rcpt_any", recipient_email.lower()
-            ): CLIENT_MAIL_PER_RECIPIENT_ANY_HOUR,
-        },
-        timedelta(hours=1),
+    # ZIF-58: never a hold's mail (see bookings.email): the only channel to an erased client.
+    if (
+        user_id is None
+        and held is None
+        and limits.hit(
+            {
+                limits.email_key(
+                    "mail_rcpt", f"{job.tenant_id}|{recipient_email.lower()}"
+                ): CLIENT_MAIL_PER_RECIPIENT_HOUR,
+                limits.email_key(
+                    "mail_rcpt_any", recipient_email.lower()
+                ): CLIENT_MAIL_PER_RECIPIENT_ANY_HOUR,
+            },
+            timedelta(hours=1),
+        )
     ):
         logger.info("email skipped", extra={"template": template, "reason": "recipient_quota"})
         return
@@ -736,7 +1174,7 @@ def send_booking(job: Job) -> None:
             datetime.now(UTC),
             sequence=row.reschedule_count,
         )
-    deliver(template, recipient_email, subject, body, ics=booking_ics, reply_to=reply_to)
+    deliver(template, recipient_email, subject, body, html, ics=booking_ics, reply_to=reply_to)
     _mark_sent(job)
 
 
@@ -757,11 +1195,11 @@ def send_booking_flood(job: Job) -> None:
         business = session.scalar(
             text("SELECT name FROM tenants WHERE id = :id"), {"id": job.tenant_id}
         )
-        subject, body = render(
+        subject, body, html = compose(
             "booking_flood", locale, {"business": business, "link": f"{app_url}/{locale}/calendar"}
         )
         status = _outbox(session, job, user_id, "booking_flood", subject)
     if status == "sent":
         return
-    deliver("booking_flood", owner.email, subject, body)
+    deliver("booking_flood", owner.email, subject, body, html)
     _mark_sent(job)

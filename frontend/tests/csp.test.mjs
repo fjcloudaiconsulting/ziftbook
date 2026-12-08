@@ -5,7 +5,7 @@ import { afterEach, describe, test } from "node:test";
 import { join } from "node:path";
 
 import { topLevelRoutes } from "../../scripts/check-reserved-routes.mjs";
-import { cspFor, cspHeaderFor, enforcedFor, newNonce, originOf, OTHER_ROUTES, PERSONAL_ROUTES, personalPage, reportUrlOf, trustedTypesReportOnly } from "../lib/csp.ts";
+import { cspFor, cspHeaderFor, enforcedFor, newNonce, originOf, OTHER_ROUTES, PERSONAL_ROUTES, personalPage, trustedTypesReportOnly } from "../lib/csp.ts";
 import { mustReload } from "../lib/personal-pages.ts";
 
 const LOCALE_DIR = join(new URL("..", import.meta.url).pathname, "app", "[locale]");
@@ -164,7 +164,7 @@ describe("the personal pages' policy: switch, reporting and soft navigation (ZIF
 
   test("fence: with a report URL every policy names it, in both reporting forms", () => {
     // Wrong implementation killed: an enforced policy that reports nowhere, so a broken checkout goes unseen.
-    const url = "https://reports.example.test/csp";
+    const url = "https://app.example.test/api/csp-reports";
     const policy = directives(cspFor("abc", null, null, url));
     assert.equal(policy["report-uri"], url);
     assert.equal(policy["report-to"], "csp");
@@ -172,13 +172,6 @@ describe("the personal pages' policy: switch, reporting and soft navigation (ZIF
     // Unset: no reporting directive at all, rather than one pointing nowhere.
     assert.equal(directives(cspFor("abc", null, null, null))["report-uri"], undefined);
     assert.equal(trustedTypesReportOnly(null), "require-trusted-types-for 'script'");
-  });
-
-  test("guard: only an https report URL is used", () => {
-    assert.equal(reportUrlOf("https://reports.example.test/csp"), "https://reports.example.test/csp");
-    for (const value of [undefined, "", "http://reports.example.test", "javascript:alert(1)", "not a url"]) {
-      assert.equal(reportUrlOf(value), null, String(value));
-    }
   });
 
   test("fence: a personal page reached by a client-side navigation from a report-only document reloads", () => {

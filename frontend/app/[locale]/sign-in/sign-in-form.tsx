@@ -63,6 +63,10 @@ export function SignInForm({ turnstileSiteKey }: { turnstileSiteKey: string | nu
         tone: "error",
         text: t.rich("noTenant", { account: (chunks) => <a href={`/${locale}/account/sign-in`}>{chunks}</a> }),
       });
+    } else if (meaning === "suspended") {
+      setMessage({ tone: "error", text: t("suspended") });
+    } else if (meaning === "paused") {
+      setMessage({ tone: "error", text: t("paused") });
     } else if (outcome.status === 403) {
       setMessage({ tone: "error", text: t("noBusiness") });
     } else {

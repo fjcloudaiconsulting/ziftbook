@@ -30,12 +30,14 @@ SLUG = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*")  # slug_ok()'s format (migration 00
 SERVICES = text("""
 SELECT s.id, s.name, s.description, s.duration_minutes,
        s.price_amount_minor, s.price_currency, s.photo_placeholder,
-       s.photo_key, s.photo_width, s.photo_height,
+       s.photo_key, s.photo_width, s.photo_height, s.payment_rule, s.deposit_pct,
        m.id AS member_id, m.display_name
 FROM services s
 JOIN service_workers sw ON sw.tenant_id = s.tenant_id AND sw.service_id = s.id
 JOIN memberships m ON m.tenant_id = sw.tenant_id AND m.id = sw.member_id
                       AND m.role <> 'removed'
+                      -- ZIF-78: a member paused past the plan's places is offered nowhere.
+                      AND m.access_paused_at IS NULL
 WHERE s.archived_at IS NULL
   AND EXISTS (SELECT 1 FROM working_hours w WHERE w.tenant_id = m.tenant_id AND w.member_id = m.id)
 ORDER BY s.id, m.display_name NULLS LAST, m.id
@@ -58,12 +60,28 @@ class PublicServiceOut(BaseModel):
     workers: list[WorkerOut]  # display_name (nulls last), then id; never empty
     placeholder: Placeholder
     photo: photos.Photo | None
-    payment: bool  # a card check at checkout (payments.offer, the one source of the minimum rule)
+    payment: bool  # a payment step at checkout (payments.rule_for, the one source of the rules)
+    # ZIF-62. The step's rule: `choice` offers a card check or paying in full, `deposit` and
+    # `prepaid` paying payment_due only. Both null when payment is false.
+    payment_rule: Literal["choice", "deposit", "prepaid"] | None
+    payment_due: Price | None  # what paying charges now; for a deposit, the rest is due in person
 
 
 class PageConsentOut(BaseModel):
     policy_version: str
     marketing_email: str
+
+
+# Built once: it is the catalogue's, the same for every page.
+CONSENT_OFFER = {
+    locale: PageConsentOut(
+        policy_version=clients.policy_version_for(locale),
+        marketing_email=clients.CONSENT_TEXTS[clients.policy_version_for(locale)][
+            "marketing_email"
+        ],
+    )
+    for locale in get_args(Locale)
+}
 
 
 class PagePaymentOut(BaseModel):
@@ -87,6 +105,9 @@ class BookingPageOut(BaseModel):
     services: list[PublicServiceOut]
     auto_confirm: bool
     payment: PagePaymentOut | None  # null while the business takes no card check
+    # ZIF-99. Where clients can write to the business: its own setting, null when it has none. Only
+    # ever a confirmed address: the database refuses any other (ZIF-232, 0087).
+    contact_email: str | None
 
 
 @router.get(
@@ -120,12 +141,20 @@ def read(slug: str, request: Request) -> BookingPageOut:
         # ZIF-145. Unpublished is byte-identical to an unknown slug: no distinct 403/410 code, and
         # no earlier check may leak that the slug exists (the tenant lookup above already 404s the
         # same way for a slug nobody owns).
-        if not settings.published:
+        if not settings.published or business_settings.suspended(db):
             raise ApiError(404, "not_found")
         account = payments.available(db, settings)  # once for the page, not per service
         services: dict[UUID, PublicServiceOut] = {}
         for row in db.execute(SERVICES):
             if row.id not in services:
+                step = payments.rule_for(
+                    account,
+                    payments.effective_rule(db, row.payment_rule),  # entitlements read once
+                    row.deposit_pct,
+                    row.price_amount_minor,
+                    row.price_currency,
+                    "booking_page",
+                )
                 services[row.id] = PublicServiceOut(
                     id=row.id,
                     name=row.name,
@@ -135,8 +164,11 @@ def read(slug: str, request: Request) -> BookingPageOut:
                     workers=[],
                     placeholder=row.photo_placeholder,
                     photo=photos.urls(row.photo_key, row.photo_width, row.photo_height),
-                    payment=account is not None
-                    and payments.meets_minimum(row.price_amount_minor, row.price_currency),
+                    payment=step is not None,
+                    payment_rule=step.rule if step is not None else None,
+                    payment_due=Price(amount_minor=step.due_minor, currency=row.price_currency)
+                    if step is not None
+                    else None,
                 )
             services[row.id].workers.append(
                 WorkerOut(id=row.member_id, display_name=row.display_name)
@@ -150,14 +182,7 @@ def read(slug: str, request: Request) -> BookingPageOut:
         timezone=settings.timezone,
         language=settings.language,
         booking_horizon_days=settings.booking_horizon_days,
-        consent={
-            locale: PageConsentOut(
-                policy_version=version,
-                marketing_email=clients.CONSENT_TEXTS[version]["marketing_email"],
-            )
-            for locale in get_args(Locale)
-            if (version := clients.policy_version_for(locale))
-        },
+        consent=CONSENT_OFFER,
         cancellation=CancellationOut(
             text=settings.cancellation_policy_text or None,
             free_cancellation_hours=settings.free_cancellation_hours,
@@ -175,4 +200,5 @@ def read(slug: str, request: Request) -> BookingPageOut:
         )
         if account is not None and minimum is not None
         else None,
+        contact_email=settings.contact_email,
     )

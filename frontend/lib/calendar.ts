@@ -2,14 +2,14 @@
 // day column (wall-clock minutes of the business zone, never ms since midnight), lane packing, the
 // visible hour range, which actions a booking offers, its history lines and the URL state. Free of
 // React so node --test can run it in any runner zone.
+import type { FeatureAccess } from "./billing.ts";
 import { canAnswerRequests } from "./console.ts";
 import { formatMoney } from "./money.ts";
 import { addDaysISO, localDateISO, localTime, localToInstant } from "./time-off.ts";
 
 export type Role = "owner" | "worker";
-// `week` is Monday to Sunday (old links keep that meaning); `days` is seven days from the shown date.
-export type View = "day" | "week" | "days";
-const VIEWS: string[] = ["day", "week", "days"];
+export type View = "day" | "week" | "month";
+const VIEWS: string[] = ["day", "week", "month"];
 
 // The shortest an item is drawn and packed: the 24px tap target at 64px an hour is 22.5 minutes, so two
 // back-to-back 15-minute bookings take lanes instead of overlapping under their minimum height. It also
@@ -34,24 +34,30 @@ export function dayWindow(dateISO: string, tz: string, n: number): { from: strin
   return { from: localToInstant(dateISO, "00:00", tz), to: localToInstant(addDaysISO(dateISO, n), "00:00", tz) };
 }
 
-/** The local days a view shows: seven from Monday, seven from the date, or the one day. */
+/** Monday-first weeks, with at least five whole weeks in the month grid. */
 export function visibleDays(view: View, dateISO: string): string[] {
-  const first = view === "week" ? weekStart(dateISO) : dateISO;
-  return Array.from({ length: view === "day" ? 1 : 7 }, (_, i) => addDaysISO(first, i));
+  const first = view === "month" ? weekStart(`${dateISO.slice(0, 7)}-01`) : view === "week" ? weekStart(dateISO) : dateISO;
+  const last = view === "month" ? addDaysISO(moveDate(view, dateISO, 1, dateISO), -1) : first;
+  const length = view === "month" ? Math.max(35, Math.ceil(((Date.parse(last) - Date.parse(first)) / 86_400_000 + 1) / 7) * 7) : view === "week" ? 7 : 1;
+  return Array.from({ length }, (_, i) => addDaysISO(first, i));
 }
 
-/** The date a view switch lands on, so the place is kept: Mon-Sun to 7 days starts at today when today is
- * in that week, else at its Monday. Every other switch keeps the date (Mon-Sun shows the Monday week that
- * holds the first visible day by itself). */
-export function switchDate(from: View, to: View, dateISO: string, todayISO: string): string {
-  if (from !== "week" || to !== "days") return dateISO;
-  return weekStart(todayISO) === weekStart(dateISO) ? todayISO : weekStart(dateISO);
+/** Previous, Today and Next; a month step lands on its first day, without end-of-month overflow. */
+export function moveDate(view: View, dateISO: string, direction: -1 | 0 | 1, todayISO: string): string {
+  if (direction === 0) return todayISO;
+  if (view !== "month") return addDaysISO(dateISO, direction * (view === "week" ? 7 : 1));
+  const [year, month] = dateISO.split("-").map(Number);
+  return new Date(Date.UTC(year, month - 1 + direction, 1)).toISOString().slice(0, 10);
 }
 
-/** The Mon-Sun switch's label from Intl short weekday names, so every locale gets its own; a trailing
- * period goes ("seg.–dom." reads "seg–dom", as designed). `weekday` formats in UTC. */
-export function monToSun(weekday: Intl.DateTimeFormat): string {
-  return ["2026-10-05", "2026-10-11"].map((day) => weekday.format(new Date(`${day}T12:00:00Z`)).replace(/\.$/, "")).join("–");
+/** Both range endpoints accept at most eight elapsed days: seven local days stay under that at DST. */
+export function agendaWindows(days: string[], tz: string): { from: string; to: string }[] {
+  return Array.from({ length: Math.ceil(days.length / 7) }, (_, i) => dayWindow(days[i * 7], tz, Math.min(7, days.length - i * 7)));
+}
+
+/** An item crossing a week boundary appears in both responses. */
+export function mergeWeeks<T extends { id: string }>(weeks: T[][]): T[] {
+  return [...new Map(weeks.flat().map((item) => [item.id, item])).values()];
 }
 
 /** The booking panel's "When", in `tz`: whether the start is today, both clock times, and whether the
@@ -137,6 +143,48 @@ export function lanes(slices: { start: number; end: number }[]): { lane: number;
   return out;
 }
 
+/** ZIF-174: the minute this slice's booking is free again, its service's interval included. The interval is
+ * drawn under the booking from its drawn end and packed with it, so a gap the service keeps never reads as
+ * free time, and a booking placed inside it sits beside it. shortcut: an interval past midnight stops at
+ * the day's end (the next day's agenda has no booking that ended the day before); draw the rest when an
+ * owner asks. */
+export function intervalEnd(slice: Slice, minutes: number | null | undefined): number {
+  // Through intervalShown: the drawn tail and its "+N min gap" name follow one rule.
+  return Math.min(1440, slice.realEnd + (intervalShown(minutes) ?? 0));
+}
+
+/** ZIF-288: the gap after a booking, or null for none (0 is a no-show or a service without a gap). The
+ * one rule the drawn tail, its accessible name, the phone list and Today's list share; it behaves as the
+ * `> 0` checks it replaced, which already read a missing field as no gap. */
+export function intervalShown(minutes: number | null | undefined): number | null {
+  return minutes && minutes > 0 ? minutes : null;
+}
+
+/** ZIF-288: a booking row's second line after the service, in the calendar's phone list and on Today:
+ * who works it (owner view only), walk-in, and the service's gap. One builder, so the two lists can't
+ * drift; each page passes its own words (Today says "With Ada", the calendar row just "Ada"). */
+export function bookingMeta(
+  booking: { worker_display_name: string | null; source: string; buffer_minutes?: number | null },
+  isOwner: boolean,
+  words: { worker(name: string | null): string; walkIn: string; interval(n: number): string },
+): string[] {
+  const gap = intervalShown(booking.buffer_minutes);
+  return [isOwner ? words.worker(booking.worker_display_name) : null, booking.source === "merchant" ? words.walkIn : null, gap ? words.interval(gap) : null].filter(
+    (word): word is string => word !== null,
+  );
+}
+
+export type Tone = "confirmed" | "waiting" | "done" | "neutral";
+
+/** ZIF-174: a booking's colour on the calendar. Never the only signal: waiting is also dashed with ◷, done
+ * carries ✓ or ✕, and every item's accessible name ends with its status. A status this build does not know
+ * is neutral, never green: the legend says green is confirmed. */
+export function toneOf(status: string): Tone {
+  if (status === "confirmed") return "confirmed";
+  if (status === "pending") return "waiting";
+  return status === "completed" || status === "no_show" ? "done" : "neutral";
+}
+
 const toMinutes = (hhmm: string) => {
   const [h, m] = hhmm.split(":").map(Number);
   return h * 60 + m;
@@ -193,11 +241,11 @@ export function mayDecline(payment: { status: string } | null | undefined, role:
  * start; leaving `completed` is the owner's alone, and a pending is answered only by who
  * `canAnswerRequests` allows. A cancellation that has started or holds a paid payment ends in a refund, so it is the owner's too,
  * and so is declining a paid request (`mayDecline`). */
-export function actionsFor(detail: { status: string; expired: boolean; starts_at: string; payment?: { status: string } | null }, role: Role, now: Date, workersAnswerRequests: boolean): Action[] {
+export function actionsFor(detail: { status: string; expired: boolean; starts_at: string; payment?: { status: string } | null }, role: Role, now: Date, workersAnswerRequests: boolean, entitlements: FeatureAccess): Action[] {
   const started = new Date(detail.starts_at).getTime() <= now.getTime();
   switch (detail.status) {
     case "pending":
-      if (detail.expired || !canAnswerRequests(role, workersAnswerRequests)) return [];
+      if (detail.expired || !canAnswerRequests(role, workersAnswerRequests, entitlements)) return [];
       return mayDecline(detail.payment, role) ? ["accept", "decline"] : ["accept"];
     case "confirmed":
       // Only a confirmed booking moves: a pending one is accepted first (the client's request was for that time).
@@ -295,11 +343,13 @@ export function historyLabel(
 }
 
 /** The booking's payment as one catalog key plus its amounts, or null when there is nothing to show
- * (no payment, or one still open or canceled). A failed refund is never worded as refunded. */
+ * (no payment, or one still open or canceled). A failed refund is never worded as refunded. `price`: given
+ * for a deposit booking (ZIF-62), whose payment is below it; the rest is due at the appointment. */
 export function paymentFact(
   payment: { status: string; amount_minor: number; currency: string; refunded_minor: number; refund_failed: boolean } | null,
   locale: string,
-): { key: "paymentChecked" | "paymentPaid" | "paymentRefunded" | "paymentRefundFailed"; params: Record<string, string>; failed: boolean } | null {
+  price?: { amount_minor: number },
+): { key: "paymentChecked" | "paymentPaid" | "paymentDeposit" | "paymentRefunded" | "paymentRefundFailed"; params: Record<string, string>; failed: boolean } | null {
   if (!payment) return null;
   const amount = formatMoney(payment.amount_minor, payment.currency, locale);
   if (payment.status === "checked") return { key: "paymentChecked", params: {}, failed: false };
@@ -308,7 +358,40 @@ export function paymentFact(
   if (payment.refunded_minor > 0) {
     return { key: "paymentRefunded", params: { amount, refunded: formatMoney(payment.refunded_minor, payment.currency, locale) }, failed: false };
   }
+  if (price && price.amount_minor > payment.amount_minor) {
+    return { key: "paymentDeposit", params: { amount, due: formatMoney(price.amount_minor - payment.amount_minor, payment.currency, locale) }, failed: false };
+  }
   return { key: "paymentPaid", params: { amount }, failed: false };
+}
+
+type Fees = { amount: string; stripeFee: string | null; fee: string; net: string | null; refunded: boolean };
+
+/** ZIF-80: every fee on a charge, as the detail panel lists them. Stripe's fee and what the business
+ * receives are null ("pending") until Stripe reports its fee; the API's net is never recomputed here.
+ * `refunded`: the net is before a refund that has since gone back, so it is not read as a receipt.
+ * Null when nothing was charged (a card check, a payment still open or canceled) or the reader is no
+ * owner (the API sends no fees then). */
+export function feesOf(
+  payment: {
+    kind: string;
+    status: string;
+    amount_minor: number;
+    currency: string;
+    refunded_minor: number;
+    fees?: { stripe_fee_minor: number | null; application_fee_minor: number; net_minor: number | null } | null;
+  } | null,
+  locale: string,
+): Fees | null {
+  const fees = payment?.fees;
+  if (!payment || !fees || payment.kind !== "pay" || payment.status !== "paid") return null;
+  const money = (minor: number) => formatMoney(minor, payment.currency, locale);
+  return {
+    amount: money(payment.amount_minor),
+    stripeFee: fees.stripe_fee_minor === null ? null : money(fees.stripe_fee_minor),
+    fee: money(fees.application_fee_minor),
+    net: fees.stripe_fee_minor === null || fees.net_minor === null ? null : money(fees.net_minor),
+    refunded: payment.refunded_minor > 0,
+  };
 }
 
 /** Whether a booking's line reads "waiting for your answer since then": the `created` line of a booking
@@ -355,7 +438,8 @@ export function parseView(
   remembered?: string | null,
 ): CalendarView {
   const date = params.get("date");
-  const view = params.get("view") ?? remembered ?? "day";
+  const askedView = params.get("view") ?? remembered ?? "day";
+  const view = askedView === "days" ? "week" : askedView;
   const asked = params.get("member");
   let member = role === "worker" ? selfId : (asked ?? "all");
   if (role === "owner" && member !== "all" && memberIds && !memberIds.includes(member)) member = "all";
@@ -391,7 +475,7 @@ export function closedDetail(before: CalendarView | null, now: CalendarView): bo
 /** A calendar URL (no locale: the locale-aware Link adds it). Whatever the patch does not name is
  * dropped when it moves the window (date, view or member): an open booking or panel never outlives what
  * it was opened from. `new` and `block` replace the open booking; `move` needs one. */
-export function hrefFor(current: Partial<CalendarView> & Pick<CalendarView, "view" | "date" | "member">, patch: Partial<CalendarView>): string {
+export function hrefFor(current: Omit<Partial<CalendarView>, "view"> & Pick<CalendarView, "date" | "member"> & { view: View | "days" }, patch: Partial<CalendarView>): string {
   const next = { ...current, ...patch };
   const moved = next.date !== current.date || next.view !== current.view || next.member !== current.member;
   const carry = (name: "booking" | "panel" | "at" | "with") => (moved && !(name in patch) ? null : (next[name] ?? null));
@@ -399,7 +483,7 @@ export function hrefFor(current: Partial<CalendarView> & Pick<CalendarView, "vie
   let panel = carry("panel");
   if (panel === "new" || panel === "block") booking = null;
   if (panel === "move" && !booking) panel = null;
-  const query = new URLSearchParams({ view: next.view, date: next.date, member: next.member });
+  const query = new URLSearchParams({ view: next.view === "days" ? "week" : next.view, date: next.date, member: next.member });
   if (booking) query.set("booking", booking);
   if (panel) {
     query.set("panel", panel);

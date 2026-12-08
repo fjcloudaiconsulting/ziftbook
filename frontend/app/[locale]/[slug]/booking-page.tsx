@@ -12,6 +12,8 @@ import {
   type AnswerOutcome,
   answerState,
   bookingBody,
+  bookingOffer,
+  bookingQuery,
   checkoutUrl,
   cleanMessage,
   doneState,
@@ -22,8 +24,10 @@ import {
   mayForget,
   nextWeekDisabled,
   type PaymentChoice,
+  payOffer,
   phoneValue,
   pickFromUrl,
+  repriced,
   returnParams,
   scanWindow,
   sendAction,
@@ -212,11 +216,26 @@ export function BookingPage({
   // --- ZIF-158: the payment step ---
   const liveService = page.services.find((svc) => svc.id === serviceId);
   const stepOn = Boolean(page.payment && liveService?.payment);
-  const [choice, setChoice] = useState<PaymentChoice>("check");
+  // ZIF-102: when the reloaded page prices the held service in another currency (the owner changed
+  // it), the steps show, and the booking sends, the new one. Adjusted while rendering, as React
+  // recommends for state that follows a prop, never in an effect.
+  const [seenLive, setSeenLive] = useState(liveService);
+  if (seenLive !== liveService) {
+    setSeenLive(liveService);
+    setFlow((f) => {
+      const service = f.service && repriced(f.service, liveService);
+      return service === f.service ? f : { ...f, service };
+    });
+  }
+  const [picked, setChoice] = useState<PaymentChoice>("check");
   const [bookingId, setBookingId] = useState<string | null>(booking);
   const [checking, setChecking] = useState(booking !== null);
   const [start, setStart] = useState<PaymentStart | null>(null);
   const [sync, setSync] = useState<SyncOut | null>(null);
+  // ZIF-62: a deposit or a prepaid service takes Pay now only, for its own amount; a booking that
+  // exists keeps the rule and amount fixed on it, whatever the service says now.
+  const toPay = bookingOffer(sync, liveService);
+  const choice: PaymentChoice = toPay?.single ? "pay" : picked;
   const [end, setEnd] = useState<End | null>(null);
   const [offer, setOffer] = useState<SyncOut | null>(null);
   const [payGone, setPayGone] = useState(false);
@@ -592,6 +611,7 @@ export function BookingPage({
         price: s.price,
         email,
         payment: s.payment.kind === "pay" ? "paid" : "checked",
+        offer: payOffer(s),
       });
       return;
     }
@@ -794,7 +814,10 @@ export function BookingPage({
       message: cleanMessage(message),
       payment: stepOn ? choice : null,
     });
-    const answer = await send(bookingsCreate({ path: { tenant_id: page.id, service_id: f.service.id }, body: { ...body, locale: loc } }));
+    // The currency of the price the button shows (sendText's): a change since is refused, never booked.
+    const answer = await send(
+      bookingsCreate({ path: { tenant_id: page.id, service_id: f.service.id }, query: bookingQuery(f.service.price), body: { ...body, locale: loc } }),
+    );
     working.current = false;
     const outcome = answerState(answer, Boolean(turnstileSiteKey));
     // Reset after EVERY answer, 201 included: a token is never reused.
@@ -889,6 +912,13 @@ export function BookingPage({
     if (outcome.kind === "policyChanged") {
       router.refresh();
       setFlow({ ...f, busy: false, banner: { where: "c", tone: "error", text: t("policyChanged") } });
+      return;
+    }
+    if (outcome.kind === "pricesChanged") {
+      // The owner changed the business's currency: load the prices again (the held service takes the
+      // new one as the page renders it), and say so by the button. Nothing was booked.
+      router.refresh();
+      setFlow({ ...f, busy: false, banner: { where: "c", tone: "note", text: t("pricesChanged") } });
       return;
     }
     if (outcome.kind === "paymentChanged") {
@@ -1063,7 +1093,9 @@ export function BookingPage({
   const price = formatMoney((sync?.price ?? s2.service.price).amount_minor, (sync?.price ?? s2.service.price).currency, locale);
   // A resumed booking without its secret yet shows the kind it was made with.
   const shown = start === null && sync ? sync.payment.kind : choice;
-  const sendText = flow.busy ? (auto ? t("booking") : t("sending")) : t(sendLabel(stepOn ? shown : null, auto), { price });
+  // What Pay now charges (a deposit is less than the price): the button and a refund name that amount.
+  const charged = stepOn && shown === "pay" && toPay ? formatMoney(toPay.due.amount_minor, toPay.due.currency, locale) : price;
+  const sendText = flow.busy ? (auto ? t("booking") : t("sending")) : t(sendLabel(stepOn ? shown : null, auto), { price: charged });
   const notSaved = emailNotSaved(account, flow.email);
   const held = accountHeld({ locked, busy: flow.busy, verifying, working: false });
   const extraTerms = termsLines(stepOn ? shown : null, Boolean(page.payment?.keeps_card_fee));
@@ -1122,7 +1154,7 @@ export function BookingPage({
       onMessageOpen={setMessageOpen}
     />
   );
-  const endText = (kind: End) => t(({ processing: "payProcessing", expired: "payExpired", expiredPaid: "payExpiredPaid", expiredProcessing: "payExpiredProcessing", stale: "payStale", checkEmail: "payCheckEmail" } as const)[kind], { price });
+  const endText = (kind: End) => t(({ processing: "payProcessing", expired: "payExpired", expiredPaid: "payExpiredPaid", expiredProcessing: "payExpiredProcessing", stale: "payStale", checkEmail: "payCheckEmail" } as const)[kind], { price: charged });
   if (checking) return frame(null, false);
   if (end === "processing" && sync) return frame(<Processing aside={bookingAside(sync)} t={t} />, false);
   // A check that failed keeps the booking: its button asks again, never resets (mayForget).
@@ -1143,6 +1175,7 @@ export function BookingPage({
       <ResumeView
         page={page}
         price={sync.price}
+        offer={payOffer(sync)}
         payment={stepOn && !payGone ? page.payment : null}
         choice={shown}
         busy={flow.busy}
@@ -1365,7 +1398,7 @@ export function BookingPage({
                   </fieldset>
                   {payGone && locked && <Banner tone="note">{t("paymentChanged")}</Banner>}
                   {stepOn && !payGone && liveService && page.payment && (
-                    <PaymentStep ref={stepRef} payment={page.payment} price={liveService.price} locale={locale} biz={page.name} choice={choice} busy={flow.busy} legend t={t} onChoice={chooseKind} onUnavailable={() => fail(t("payUnavailable"))} />
+                    <PaymentStep ref={stepRef} payment={page.payment} price={liveService.price} offer={payOffer(liveService)} locale={locale} biz={page.name} choice={choice} busy={flow.busy} legend t={t} onChoice={chooseKind} onUnavailable={() => fail(t("payUnavailable"))} />
                   )}
                   {/* Rendered visibly (never display:none) and kept mounted once the details are
                    * open: an interaction-only challenge must be able to actually appear here. */}

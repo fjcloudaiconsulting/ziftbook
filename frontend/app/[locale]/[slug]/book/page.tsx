@@ -6,7 +6,7 @@ import { parseCheckout } from "@/lib/booking-page";
 import { appVersion } from "@/lib/version";
 
 import { AccountButton } from "../../_ui/account-button";
-import { LanguageSwitcher } from "../../_ui/header";
+import { OwnLanguageSwitcher } from "../../_ui/header";
 import { Outcome } from "../../_ui/parts";
 import styles from "../../_ui/ui.module.css";
 import { BookingPage } from "../booking-page";
@@ -43,7 +43,7 @@ export default async function CheckoutPage({
     const t = await getTranslations("BookingPage");
     return (
       <>
-        <header className={styles.minimalHeader}><AccountButton /><LanguageSwitcher /></header>
+        <header className={styles.minimalHeader}><AccountButton /><OwnLanguageSwitcher /></header>
         <main className={styles.screen}>
           <div className={styles.col}>
             <Outcome icon="calendar" title={t("loadErrorTitle")} lede={t("loadErrorLede")}>
@@ -63,7 +63,7 @@ export default async function CheckoutPage({
 
   return (
     <>
-      <header className={styles.minimalHeader}><AccountButton /><LanguageSwitcher /></header>
+      <header className={styles.minimalHeader}><AccountButton /><OwnLanguageSwitcher /></header>
       <BookingPage
         page={loaded.data}
         locale={locale}

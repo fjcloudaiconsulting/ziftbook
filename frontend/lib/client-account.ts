@@ -15,7 +15,8 @@ export function accountSignInOutcome(
   hasSiteKey: boolean,
 ): "ok" | "invalid" | "unavailable" | "challenge" | "try_later" | "error" {
   if (status === 403 && code === "account_unavailable") return "unavailable";
-  return signInOutcome(status, code, hasSiteKey);
+  const outcome = signInOutcome(status, code, hasSiteKey);
+  return outcome === "suspended" || outcome === "paused" ? "error" : outcome;
 }
 
 // --- Your bookings (GET /api/account/history) ---
@@ -52,12 +53,12 @@ export type Pill = { label: "waiting" | "confirmed" | "cancelled" | "declined" |
 /** A row's status pill: "waiting" and "confirmed" for what is ahead, nothing for a past booking that went ahead,
  * and what happened otherwise, muted. */
 export function statusPill(status: string, upcoming: boolean): Pill | null {
-  if (status === "pending") return { label: "waiting", tone: "warn" };
-  if (status === "confirmed" || status === "completed") return upcoming && status === "confirmed" ? { label: "confirmed", tone: "ok" } : null;
-  if (status === "cancelled_by_client" || status === "cancelled_by_merchant") return { label: "cancelled", tone: "muted" };
-  if (status === "declined") return { label: "declined", tone: "muted" };
-  if (status === "expired") return { label: "expired", tone: "muted" };
-  if (status === "no_show") return { label: "noShow", tone: "muted" };
+  if (status === "pending") return { label: "waiting", tone: "warn" }; // i18n-allow: Catalog key and pill style.
+  if (status === "confirmed" || status === "completed") return upcoming && status === "confirmed" ? { label: "confirmed", tone: "ok" } : null; // i18n-allow: Catalog key and pill style.
+  if (status === "cancelled_by_client" || status === "cancelled_by_merchant") return { label: "cancelled", tone: "muted" }; // i18n-allow: Catalog key and pill style.
+  if (status === "declined") return { label: "declined", tone: "muted" }; // i18n-allow: Catalog key and pill style.
+  if (status === "expired") return { label: "expired", tone: "muted" }; // i18n-allow: Catalog key and pill style.
+  if (status === "no_show") return { label: "noShow", tone: "muted" }; // i18n-allow: Catalog key and pill style.
   return null;
 }
 
@@ -185,9 +186,9 @@ export function linkRequestShape(purpose: LinkPurpose): {
   tooMany: "SignUp" | "ForgotPassword";
   endpoint: "accountSignUp" | "platformAccountSignUp" | "accountRequestPasswordReset";
 } {
-  if (purpose === "password_reset") return { action: "password_reset", lede: "resetLede", tooMany: "ForgotPassword", endpoint: "accountRequestPasswordReset" };
-  if (purpose === "account_sign_up") return { action: "sign_up", lede: "clientLede", tooMany: "SignUp", endpoint: "platformAccountSignUp" };
-  return { action: "sign_up", lede: "signUpLede", tooMany: "SignUp", endpoint: "accountSignUp" };
+  if (purpose === "password_reset") return { action: "password_reset", lede: "resetLede", tooMany: "ForgotPassword", endpoint: "accountRequestPasswordReset" }; // i18n-allow: Catalog namespace and API identifiers.
+  if (purpose === "account_sign_up") return { action: "sign_up", lede: "clientLede", tooMany: "SignUp", endpoint: "platformAccountSignUp" }; // i18n-allow: Catalog namespace and API identifiers.
+  return { action: "sign_up", lede: "signUpLede", tooMany: "SignUp", endpoint: "accountSignUp" }; // i18n-allow: Catalog namespace and API identifiers.
 }
 
 // --- Finishing the account (POST /api/account/sign-up/complete) ---

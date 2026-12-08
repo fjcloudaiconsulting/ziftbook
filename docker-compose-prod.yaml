@@ -6,7 +6,7 @@
 # CONTRIBUTING.md.
 # ZIF_CLIENT_IP_HEADER is not passed through here on purpose. Port 3000 is published directly (on 127.0.0.1 only), so any
 # header can be forged, and every visitor shares the web app's address and its per-IP rate limits. Fine
-# for trying a release; production runs on k3s behind Cloudflare (CONTRIBUTING.md, "Client IP").
+# for trying a release; production runs in the cluster behind the edge (CONTRIBUTING.md, "Client IP").
 name: ziftbook
 
 # Fixed addresses, so the backend can trust exactly the frontend (ZIF_TRUSTED_PROXIES). If this
@@ -23,7 +23,7 @@ networks:
 
 services:
   postgres:
-    image: mirror.gcr.io/library/postgres:18@sha256:edb0c08dc33befd0262ab3b5cf1c4f3f8cfd8b09e88c05b45adee29d6761ddb6
+    image: mirror.gcr.io/library/postgres:18@sha256:e754b839f447639b7004895f4d8a4bfcb4e9dbe3a1bc035f27f646562a16fd61
     restart: unless-stopped
     environment:
       POSTGRES_USER: ziftbook
@@ -40,7 +40,7 @@ services:
 
   # Creates or updates the database roles (backend/migrations/bootstrap.sql); idempotent, runs on every start.
   db-init:
-    image: mirror.gcr.io/library/postgres:18@sha256:edb0c08dc33befd0262ab3b5cf1c4f3f8cfd8b09e88c05b45adee29d6761ddb6
+    image: mirror.gcr.io/library/postgres:18@sha256:e754b839f447639b7004895f4d8a4bfcb4e9dbe3a1bc035f27f646562a16fd61
     depends_on:
       postgres:
         condition: service_healthy
@@ -94,6 +94,7 @@ services:
       ZIF_RATE_LIMIT_KEY: ${ZIF_RATE_LIMIT_KEY:-}
       ZIF_STRIPE_SECRET_KEY: ${ZIF_STRIPE_SECRET_KEY:-}
       ZIF_STRIPE_WEBHOOK_SECRET: ${ZIF_STRIPE_WEBHOOK_SECRET:-}
+      ZIF_STRIPE_BILLING_WEBHOOK_SECRET: ${ZIF_STRIPE_BILLING_WEBHOOK_SECRET:-}
       ZIF_STRIPE_PUBLISHABLE_KEY: ${ZIF_STRIPE_PUBLISHABLE_KEY:-}
       ZIF_APP_URL: ${ZIF_APP_URL:?set ZIF_APP_URL}
       OTEL_EXPORTER_OTLP_ENDPOINT: ${ZIF_OTEL_EXPORTER_OTLP_ENDPOINT:-}
@@ -127,6 +128,9 @@ services:
       ZIF_LOG_FORMAT: ${ZIF_LOG_FORMAT:-json}
       ZIF_LOG_SQL: ${ZIF_LOG_SQL:-false}
       ZIF_HEALTHCHECK_URL: ${ZIF_HEALTHCHECK_URL:-}
+      # An incident's evidence hold (ZIF-235): YYYY-MM-DD, exclusive (it holds until 00:00 UTC on that
+      # date), from tomorrow to at most 90 days ahead. Unset normally.
+      ZIF_RETENTION_HOLD_UNTIL: ${ZIF_RETENTION_HOLD_UNTIL:-}
       ZIF_STRIPE_SECRET_KEY: ${ZIF_STRIPE_SECRET_KEY:-}
       # The recipient limits' keys hold a client's address: peppered like the API's (ZB-25).
       ZIF_RATE_LIMIT_KEY: ${ZIF_RATE_LIMIT_KEY:-}

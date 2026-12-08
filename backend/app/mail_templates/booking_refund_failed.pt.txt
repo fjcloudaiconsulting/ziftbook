@@ -1,0 +1,12 @@
+Seu reembolso não pôde ser concluído
+# Seu reembolso não pôde ser concluído
+
+Sentimos muito: o reembolso de $amount de $business referente a este agendamento não pôde ser concluído.
+
+| $service
+| $date às $time ($zone)
+| $with
+
+Entre em contato com $business para receber seu dinheiro de volta.
+
+$contact

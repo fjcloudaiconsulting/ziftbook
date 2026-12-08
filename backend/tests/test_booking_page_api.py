@@ -8,13 +8,14 @@ from fastapi.testclient import TestClient
 from httpx2 import Response
 from sqlalchemy import Engine, text
 
-from app import clients, limits
+from app import business_settings, clients, limits
 from app.db import tenant_context
 from app.main import create_app
 from tests.conftest import (
     People,
     add_membership,
     add_user,
+    confirm_contact_email,
     email_of,
     events,
     fresh_address,
@@ -23,6 +24,7 @@ from tests.conftest import (
     put_settings,
     save_setting,
     signed_in,
+    suspend,
 )
 from tests.test_availability_api import assign, get, new_service, set_display_name, weekdays
 from tests.test_bookings_api import post_booking
@@ -128,6 +130,7 @@ def test_the_page_answers_exactly_the_documented_fields(
         "services",
         "auto_confirm",
         "payment",
+        "contact_email",
     }
     assert body["payment"] is None  # the default business takes no card check
     assert (body["id"], body["slug"], body["name"]) == (str(people.a), slug, "a")
@@ -149,8 +152,14 @@ def test_the_page_answers_exactly_the_documented_fields(
             "placeholder",
             "photo",
             "payment",
+            "payment_rule",
+            "payment_due",
         }
-        assert service["payment"] is False
+        assert (service["payment"], service["payment_rule"], service["payment_due"]) == (
+            False,
+            None,
+            None,
+        )
         assert set(service["price"]) == {"amount_minor", "currency"}
         for worker in service["workers"]:
             assert set(worker) == {"id", "display_name"}
@@ -226,6 +235,43 @@ def test_publishing_gates_all_three_routes_and_only_an_owner_may_flip_it(
         {"old": False, "new": True},
         {"old": True, "new": False},
     ]
+
+
+# ZIF-73 F4 FENCE. Wrong impl: the suspension checked on one or two of the three public routes, or
+# answered with a code of its own instead of the unpublished 404.
+def test_a_suspended_business_answers_every_public_route_like_an_unpublished_one(
+    people: People, app: FastAPI, owner: TestClient, slug: str, ready: str
+) -> None:
+    client = new_client(app)
+
+    def answers() -> list[tuple[int, bytes]]:
+        return [
+            (r.status_code, r.content)
+            for r in (
+                page(client, slug),
+                get(client, people.a, ready),
+                post_booking(client, people.a, ready),
+            )
+        ]
+
+    assert [status for status, _ in answers()] == [200, 200, 201]  # positive control
+    suspend(people.a)
+    suspended = answers()
+    suspend(people.a, on=False)
+    assert put_settings(owner, {"published": False}).status_code == 200
+
+    assert [status for status, _ in suspended] == [404, 404, 404]
+    assert suspended == answers()
+
+
+# ZIF-73 F4 helper control. Kills: a lookup that ignores which business the transaction is in.
+def test_the_suspended_helper_reads_only_its_own_business(people: People) -> None:
+    suspend(people.a)
+
+    with tenant_context(people.a) as db:
+        assert business_settings.suspended(db) is True
+    with tenant_context(people.b) as db:
+        assert business_settings.suspended(db) is False
 
 
 # F9. fence
@@ -438,6 +484,32 @@ def test_the_cancellation_terms_are_the_saved_settings(
     }
     assert put_settings(owner, {"cancellation_policy_text": ""}).status_code == 200
     assert page(new_client(app), slug).json()["cancellation"]["text"] is None
+
+
+# ZIF-99 fence. The page shows the business's own contact email: its confirmed address, and null
+# when there is none. Kills a page that reads another business's settings, a hard-coded null, or a
+# stale value after the owner unsets it. ZIF-232 x ZIF-99 fences (F-PR3.1, F-PR3.2): an address
+# still waiting for its link is never shown, whether or not one is confirmed.
+def test_the_contact_email_is_the_confirmed_address_and_null_without_one(
+    people: People, app: FastAPI, owner: TestClient, slug: str
+) -> None:
+    def shown() -> object:
+        return page(new_client(app), slug).json()["contact_email"]
+
+    assert shown() is None
+    confirm_contact_email(people.b, "other@example.com")  # another business's address
+    assert shown() is None
+
+    assert put_settings(owner, {"contact_email": "waiting@example.com"}).status_code == 200
+    assert shown() is None  # F-PR3.1: waiting, nothing confirmed
+
+    confirm_contact_email(people.a, "shop@example.com")
+    assert shown() == "shop@example.com"
+    assert put_settings(owner, {"contact_email": "next@example.com"}).status_code == 200
+    assert shown() == "shop@example.com"  # F-PR3.2: the confirmed one, while the next waits
+
+    assert put_settings(owner, {"contact_email": None}).status_code == 200
+    assert shown() is None
 
 
 # 23. fence. Every locale's offered version is one a booking accepts; the page has no top-level one.

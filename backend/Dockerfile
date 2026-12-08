@@ -1,6 +1,6 @@
 # syntax=mirror.gcr.io/docker/dockerfile:1@sha256:4edf897a3ffa55b89f906fc8cc78afdb3f1834cc9c7083565e611a8a7d5fe99e
-FROM mirror.gcr.io/library/python:3.15-slim@sha256:533b0b2f9b5d46fd097091cf826f27902f1d6c3bca714b6dc74551356aa97a51 AS base
-COPY --from=ghcr.io/astral-sh/uv:0.13.5@sha256:32a7bb39b496babbd997b0a39a4d66c126bdaf5661b302bf6f06abda8deca6ff /uv /uvx /bin/
+FROM mirror.gcr.io/library/python:3.15-slim@sha256:65a65fc7b30b06cb6df4930fd4650697cb23f4c2698ab81fc87e4b031bc36928 AS base
+COPY --from=ghcr.io/astral-sh/uv:0.13.13@sha256:b22461f453ec935bce4a4c3f81f6a0b108868936a28d19ba268187a561bb27af /uv /uvx /bin/
 ENV UV_LINK_MODE=copy \
     UV_COMPILE_BYTECODE=1 \
     UV_PYTHON_DOWNLOADS=0 \
@@ -18,6 +18,15 @@ ENV PATH="/app/.venv/bin:$PATH"
 EXPOSE 8000
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--reload", "--reload-dir", "app", "--no-proxy-headers"]
 
+# ZIF-230: the photo decoder's isolation tests (tests/test_photo_isolation.py) in this image's own
+# interpreter and Pillow, on the architecture being built, as the pods' non-root uid: the child's
+# limits, syscall filter (per-architecture tables) and memory headroom are proven where they ship.
+# They need no database. The prod image mounts this stage's marker, so it never builds without it.
+FROM dev AS photo-check
+USER 10001:10001
+RUN PYTHONDONTWRITEBYTECODE=1 python -m pytest -q -p no:cacheprovider tests/test_photo_isolation.py \
+    && touch /tmp/photo-check.ok
+
 FROM base AS build
 RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=bind,source=uv.lock,target=uv.lock \
@@ -25,7 +34,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --locked --no-install-project --no-dev
 
 # Release images: runtime dependencies and app code only, non-root.
-FROM mirror.gcr.io/library/python:3.15-slim@sha256:533b0b2f9b5d46fd097091cf826f27902f1d6c3bca714b6dc74551356aa97a51 AS runtime
+FROM mirror.gcr.io/library/python:3.15-slim@sha256:65a65fc7b30b06cb6df4930fd4650697cb23f4c2698ab81fc87e4b031bc36928 AS runtime
 RUN useradd --system --uid 10001 --no-create-home app
 WORKDIR /app
 COPY --from=build /app/.venv /app/.venv
@@ -47,6 +56,7 @@ CMD ["alembic", "upgrade", "head"]
 
 # Backend image. The worker reuses it with another command.
 FROM runtime AS prod
+RUN --mount=type=bind,from=photo-check,source=/tmp/photo-check.ok,target=/tmp/photo-check.ok true
 ARG APP_VERSION=dev
 ARG APP_REVISION=dev
 ENV ZIF_APP_VERSION=$APP_VERSION \

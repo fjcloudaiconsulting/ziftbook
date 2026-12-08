@@ -281,7 +281,7 @@ class HistoryPage(BaseModel):
 
 
 HISTORY = text("SELECT * FROM own_bookings(:h, :before_starts_at, :before_key, :limit)")
-# One section (0076): upcoming soonest first after the cursor, or past newest first before it.
+# One section (0114): upcoming soonest first after the cursor, or past newest first before it.
 HISTORY_SECTION = text(
     "SELECT * FROM own_bookings_in(:h, :upcoming, :after_starts_at, :after_key, :limit)"
 )

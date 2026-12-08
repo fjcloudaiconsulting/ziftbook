@@ -1,6 +1,7 @@
 // Logic behind the admin sign-in screens: routing on the session, the manual key, the recovery-codes file and the
 // error-code to state mapping.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { describe, test } from "node:test";
 
 import { appCode, enrolCommand, factorState, recoveryFile, secretGroups, shellQuote, stepFor } from "../lib/admin.ts";
@@ -85,5 +86,55 @@ describe("shell quoting edge cases", () => {
   test("empty and multi-line values", () => {
     assert.equal(shellQuote(""), "''");
     assert.equal(shellQuote("a\nb"), "'a\nb'");
+  });
+});
+
+describe("a stopped setup", () => {
+  // ZIF-262: entering the same ticket again keeps the wrong-code count, so the way out is a new ticket from the
+  // command, in every language.
+  const expected = {
+    en: {
+      enrolLocked:
+        "Too many wrong codes were entered, so this setup stopped, and this ticket can't start it again. Ask for a new ticket with:",
+      newTicket: "Enter a new ticket",
+    },
+    nl: {
+      enrolLocked:
+        "Er zijn te veel verkeerde codes ingevuld, dus het instellen is gestopt, en met dit ticket begin je niet opnieuw. Vraag een nieuw ticket aan met:",
+      newTicket: "Nieuw ticket invullen",
+    },
+    pt: {
+      enrolLocked:
+        "Foram digitados códigos errados demais, então a configuração foi interrompida, e este ticket não serve para recomeçar. Peça um ticket novo com:",
+      newTicket: "Digitar um ticket novo",
+    },
+  };
+  for (const [locale, texts] of Object.entries(expected)) {
+    test(`asks for a new ticket (${locale})`, () => {
+      const { Admin } = JSON.parse(readFileSync(new URL(`../messages/${locale}.json`, import.meta.url), "utf8"));
+      assert.deepEqual({ enrolLocked: Admin.enrolLocked, newTicket: Admin.newTicket }, texts);
+    });
+  }
+});
+
+describe("a ticket entered after a stopped setup", () => {
+  // node --test cannot render these components (no DOM or React renderer here, as today.test.mjs notes), so these
+  // check the answer mapping and, loosely, which step uses what.
+  const enrol = readFileSync(new URL("../app/[locale]/admin/sign-in/enrol.tsx", import.meta.url), "utf8");
+  const ticketStep = enrol.slice(enrol.indexOf("export function TicketStep"), enrol.indexOf("function SetupStopped"));
+  const scanStep = enrol.slice(enrol.indexOf("export function ScanStep"), enrol.indexOf("export function RecoveryCodes"));
+  // ZIF-275 fence. Kills: a stopped enrolment's ticket (403 second_factor_locked from begin, also after a reload)
+  // shown as a wrong ticket or "something went wrong" instead of the "Setup stopped" screen the confirm step shows.
+  test("a stopped enrolment's ticket shows the Setup stopped screen, not a QR code", () => {
+    assert.equal(factorState(403, "second_factor_locked"), "locked");
+    assert.match(ticketStep, /state === "locked"/);
+    assert.match(ticketStep, /<SetupStopped/);
+    assert.match(scanStep, /<SetupStopped/);
+  });
+  // ZIF-262: back on the ticket form from that screen, the admin still reads why and what to do, not only "that
+  // ticket doesn't match", and a refused ticket then keeps only that text.
+  test("the stopped screen takes its text to the ticket form, marked to stay", () => {
+    for (const step of [ticketStep, scanStep]) assert.match(step, /text: t\("enrolLocked"\), sticky: true/);
+    assert.match(ticketStep, /state === "wrong"\) \{\s*setMessage\(sticky\);/);
   });
 });

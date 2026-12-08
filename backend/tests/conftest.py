@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import secrets
+import sys
 import threading
 import time
 import urllib.parse
@@ -43,7 +44,18 @@ from sqlalchemy.engine import URL, make_url
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import NullPool
 
-from app import admin, auth, logs, mail, passwords, payments, stripe_gateway, tracing
+from app import (
+    admin,
+    auth,
+    billing,
+    entitlements,
+    logs,
+    mail,
+    passwords,
+    payments,
+    stripe_gateway,
+    tracing,
+)
 from app.db import SessionLocal, tenant_context
 from app.jobs import run_once
 from app.worker import KINDS
@@ -68,6 +80,31 @@ cast(TracerProvider, trace.get_tracer_provider()).add_span_processor(
 # pytest's, and before collection imports app.main and calls logs.configure(), which reassigns
 # threading.excepthook process-wide for the rest of the session.
 _pytest_thread_hook: Callable[[threading.ExceptHookArgs], object] = threading.excepthook
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo[None]) -> Any:
+    """ZIF-230: on Linux, as anyone but root, no photo isolation test may skip. They skip only on
+    macOS (no /proc, no RLIMIT_AS, no seccomp) or as root (no RLIMIT_NPROC), so a broken skip
+    condition cannot hide a guarantee on CI or in the image's photo-check stage."""
+    report: pytest.TestReport = yield
+    if (
+        report.skipped
+        and item.path.name == "test_photo_isolation.py"
+        and sys.platform == "linux"
+        and os.geteuid() != 0
+    ):
+        report.outcome = "failed"
+    return report
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _hardened() -> None:
+    """ZIF-230: the API is non-dumpable before it decodes a photo (main.py's lifespan); so is the
+    test process, which decodes them too. A no-op off Linux."""
+    from app import photos
+
+    photos.harden()
 
 
 @pytest.hookimpl(trylast=True)
@@ -284,6 +321,7 @@ def _mailgun_post(self: requests.Session, url: str, *args: Any, **kwargs: Any) -
     raw: bytes = kwargs["files"]["message"][1]
     parsed = message_from_bytes(raw, policy=email_policy)
     text_part = parsed.get_body(("plain",))
+    html_part = parsed.get_body(("html",))
     MAILGUN_CALLS.append(
         {
             "ID": str(uuid.uuid4()),
@@ -295,6 +333,7 @@ def _mailgun_post(self: requests.Session, url: str, *args: Any, **kwargs: Any) -
             "To": kwargs["data"]["to"],
             "Subject": parsed["Subject"],
             "Text": text_part.get_content() if text_part is not None else "",
+            "Html": html_part.get_content() if html_part is not None else "",
             "Raw": raw.decode(),
             "Headers": {name: parsed.get_all(name) for name in parsed},
         }
@@ -423,6 +462,7 @@ METRIC_KEYS = {
     "stripe.result",
     "payment.kind",
     "payment.outcome",
+    "photo.outcome",
     "db.client.connection.state",
     "db.client.connection.pool.name",
 }
@@ -552,6 +592,29 @@ def worker_engine(migrated: None) -> Iterator[Engine]:
         yield engine
 
 
+@pytest.fixture
+def superuser(migrate_engine: Engine) -> Iterator[Engine]:
+    """The superuser on this xdist worker's database: seeds and backdates past row-level
+    security (the retention tests, ZIF-235)."""
+    engine = create_engine(
+        make_url(ADMIN_DATABASE_URL).set(database=migrate_engine.url.database), poolclass=NullPool
+    )
+    yield engine
+    engine.dispose()
+
+
+@pytest.fixture
+def audit_marker(superuser: Engine) -> Iterator[str]:
+    """A target prefix for this test's audit rows; they go afterwards, whatever the test did."""
+    prefix = f"test-retention:{uuid.uuid4()}"
+    yield prefix
+    with superuser.begin() as conn:
+        conn.execute(text("DELETE FROM audit_events WHERE target LIKE :p"), {"p": f"{prefix}%"})
+        conn.execute(
+            text("DELETE FROM platform_audit_events WHERE target LIKE :p"), {"p": f"{prefix}%"}
+        )
+
+
 @contextmanager
 def jobs_as_the_worker() -> Iterator[None]:
     """SessionLocal bound to ziftbook_worker on the database it is bound to now, as the worker
@@ -577,10 +640,98 @@ def bound(app_engine: Engine) -> Iterator[None]:
     SessionLocal.configure(bind=None)
 
 
+# ZIF-78 (ruling R4): the plan every business without a grant, subscription or trial is on here,
+# so tests written before plans keep today's behaviour. A gate test puts its business on explicit
+# values with give_plan; one about the seeded Free plan requests free_default.
+ALL_FEATURES: dict[str, object] = {
+    **{key: True for key, feature in entitlements.FEATURES.items() if feature.kind == "flag"},
+    "places": 50,
+    "messages_per_month": 1000,
+    "platform_fee_direct": 0,
+    "platform_fee_marketplace": 0,
+}
+assert entitlements.validate(ALL_FEATURES).keys() == entitlements.FEATURES.keys()
+PLAN = text("""
+INSERT INTO plans (slug, name, values) VALUES (:slug, '{"en": "T", "nl": "T", "pt": "T"}',
+  CAST(:values AS jsonb))
+ON CONFLICT (slug) DO UPDATE SET values = excluded.values, archived_at = NULL
+RETURNING id
+""")
+SET_DEFAULT_PLAN = text(f"""
+WITH plan AS ({PLAN.text})
+UPDATE platform_billing SET default_plan_id = plan.id FROM plan
+""")
+# No pool: an idle connection kept open would block a CREATE DATABASE ... TEMPLATE of this one.
+BILLING = create_engine(os.environ["ZIF_MIGRATE_DATABASE_URL"], poolclass=NullPool)
+
+
+@pytest.fixture(autouse=True)
+def _all_features_default(request: pytest.FixtureRequest) -> None:
+    """Point the default plan at ALL_FEATURES before every test that uses the database. Every test,
+    not once: a migration test that downgrades past 0103 re-seeds Free as the default."""
+    if "migrated" not in request.fixturenames:
+        return
+    request.getfixturevalue("migrated")
+    with BILLING.begin() as conn:
+        conn.execute(SET_DEFAULT_PLAN, {"slug": "all-features", "values": json.dumps(ALL_FEATURES)})
+
+
+@pytest.fixture
+def free_default() -> Iterator[None]:
+    """The seeded Free plan as the default for this test; the all-features plan again after."""
+    with BILLING.begin() as conn:
+        conn.execute(
+            text(
+                "UPDATE platform_billing SET default_plan_id = (SELECT id FROM plans"
+                " WHERE slug = 'free')"
+            )
+        )
+    yield
+    with BILLING.begin() as conn:
+        conn.execute(
+            text(
+                "UPDATE platform_billing SET default_plan_id = (SELECT id FROM plans"
+                " WHERE slug = 'all-features')"
+            )
+        )
+
+
+def give_plan(tenant_id: uuid.UUID, values: dict[str, object]) -> None:
+    """Put one business on exactly these values (registry defaults for the rest): a plan holding
+    them, granted to it open-ended. A fixture deleting the business calls delete_billing first."""
+    checked = entitlements.validate(values)
+    encoded = json.dumps(checked, sort_keys=True)
+    slug = f"given-{hashlib.sha256(encoded.encode()).hexdigest()[:16]}"
+    with migrate_tenant_context(BILLING, tenant_id) as conn:
+        plan = conn.scalar(PLAN, {"slug": slug, "values": encoded})
+        conn.execute(
+            text("""
+            INSERT INTO plan_grants (tenant_id, plan_id, reason, admin_user_id)
+            VALUES (:t, :p, 'test', :t)
+            ON CONFLICT (tenant_id) DO UPDATE SET plan_id = excluded.plan_id, ends_at = NULL
+            """),
+            {"t": tenant_id, "p": plan},
+        )
+
+
+def delete_billing(conn: Connection, tenant_ids: Iterable[object]) -> None:
+    """The billing rows that hold a business (no ON DELETE CASCADE), as the migrate role, one
+    business at a time (forced row-level security)."""
+    for tenant_id in tenant_ids:
+        conn.execute(text("SELECT set_config('app.tenant_id', :t, true)"), {"t": str(tenant_id)})
+        for table in ("plan_grants", "business_overrides", "plan_offers", "subscriptions"):
+            conn.execute(text(f"DELETE FROM {table}"))
+
+
 def fresh_address() -> str:
-    """A new IPv6 /64, so per-IP rate limits never carry over between tests or runs. No zero groups:
-    Postgres would print 2001:db8:abc:0::1 as 2001:db8:abc::1."""
-    return f"2001:db8:{secrets.randbelow(65535) + 1:x}:{secrets.randbelow(65535) + 1:x}::1"
+    """A new IPv6 /64 in a new /48, so per-IP rate limits never carry over between tests or runs:
+    auth limits key IPv6 by /48 (limits.AUTH_V6_PREFIX), and 2001:db8::/32 leaves only 16 bits of
+    /48s, so tests collided. 3fff::/20 (RFC 9637, documentation) leaves 28. No zero groups:
+    Postgres would print 3fff:abc:1:0::1 as 3fff:abc:1::1."""
+    return (
+        f"3fff:{secrets.randbelow(0xFFF) + 1:x}:{secrets.randbelow(0xFFFF) + 1:x}"
+        f":{secrets.randbelow(0xFFFF) + 1:x}::1"
+    )
 
 
 def new_client(app: FastAPI, address: str | None = None) -> TestClient:
@@ -758,9 +909,17 @@ def delete_services(conn: Connection, tenant_ids: Iterable[object]) -> None:
 
 def delete_clients(conn: Connection, tenant_ids: Iterable[object]) -> None:
     """The app role can delete neither consents nor clients; fixtures remove them as the migrate
-    role, one business at a time (forced row-level security), consents first for the foreign key."""
+    role, one business at a time (forced row-level security), consents and contact holds first for
+    the foreign key.
+
+    client_erasure_holds may not exist: some test_migrations.py tests call this while temporarily
+    downgraded below 0064.
+    """
+    has_holds = conn.scalar(text("SELECT to_regclass('client_erasure_holds')")) is not None
     for tenant_id in tenant_ids:
         conn.execute(text("SELECT set_config('app.tenant_id', :t, true)"), {"t": str(tenant_id)})
+        if has_holds:
+            conn.execute(text("DELETE FROM client_erasure_holds"))
         conn.execute(text("DELETE FROM consents"))
         conn.execute(text("DELETE FROM clients"))
 
@@ -858,6 +1017,28 @@ def save_setting(tenant_id: uuid.UUID, key: str, value: Any) -> None:
         )
 
 
+def confirm_contact_email(tenant_id: uuid.UUID, email: str) -> None:
+    """Make email the business's contact email, and drop any waiting address, as a confirmed link
+    leaves them. As the migrate role: the settings guard lets no other role write the key (ZIF-232,
+    0087). Unlike the real confirm, it writes no audit row, no confirmation record and tells no
+    owner: a test of those goes through the link."""
+    engine = create_engine(os.environ["ZIF_MIGRATE_DATABASE_URL"], poolclass=NullPool)
+    try:
+        with migrate_tenant_context(engine, tenant_id) as conn:
+            conn.execute(
+                text("""
+                INSERT INTO settings (tenant_id, key, value)
+                VALUES (current_setting('app.tenant_id')::uuid, 'contact_email',
+                        to_jsonb(CAST(:e AS text)))
+                ON CONFLICT (tenant_id, key) DO UPDATE SET value = excluded.value
+                """),
+                {"e": email},
+            )
+            conn.execute(text("DELETE FROM contact_email_requests"))
+    finally:
+        engine.dispose()
+
+
 def signed_in(app: FastAPI, tenant_id: uuid.UUID, user_id: uuid.UUID) -> TestClient:
     """A client holding a session in that business, as that person."""
     with tenant_context(tenant_id) as session:
@@ -884,6 +1065,22 @@ def add_membership(tenant_id: uuid.UUID, user_id: uuid.UUID, role: str = "worker
             conn.execute(
                 text("INSERT INTO memberships (tenant_id, user_id, role) VALUES (:t, :u, :r)"),
                 {"t": tenant_id, "u": user_id, "r": role},
+            )
+    finally:
+        migrate.dispose()
+
+
+def suspend(tenant_id: uuid.UUID, on: bool = True) -> None:
+    """Suspend a business (ZIF-73), or lift it, as the migrate role: nothing in the app does yet."""
+    migrate = create_engine(os.environ["ZIF_MIGRATE_DATABASE_URL"], poolclass=NullPool)
+    try:
+        with migrate.begin() as conn:
+            conn.execute(
+                text(
+                    "UPDATE tenants SET suspended_at = CASE WHEN :on THEN now() END,"
+                    " suspension_reason = CASE WHEN :on THEN 'test' END WHERE id = :t"
+                ),
+                {"t": tenant_id, "on": on},
             )
     finally:
         migrate.dispose()
@@ -918,19 +1115,38 @@ def end_membership(tenant_id: uuid.UUID, user_id: uuid.UUID) -> None:
 def people(migrate_engine: Engine, bound: None) -> Iterator[People]:
     # As the migrate role: the app role creates neither businesses nor users (ZB-10).
     with migrate_engine.begin() as conn:
-        a = conn.scalar(text("INSERT INTO tenants (name) VALUES ('a') RETURNING id"))
-        b = conn.scalar(text("INSERT INTO tenants (name) VALUES ('b') RETURNING id"))
-    people = People(
-        a=a,
-        b=b,
-        only_a=add_user(migrate_engine),
-        only_b=add_user(migrate_engine),
-        both=add_user(migrate_engine, locale="nl"),
-    )
-    add_membership(a, people.only_a)
-    add_membership(b, people.only_b)
-    add_membership(a, people.both, "owner")
-    add_membership(b, people.both)
+        tenants = {
+            name: tenant_id
+            for name, tenant_id in conn.execute(
+                text("INSERT INTO tenants (name) VALUES ('a'), ('b') RETURNING name, id")
+            )
+        }
+        a, b = tenants["a"], tenants["b"]
+        people = People(a=a, b=b, only_a=uuid.uuid7(), only_b=uuid.uuid7(), both=uuid.uuid7())
+        # Seed together: thousands of tests need these rows, not eight separate connections.
+        conn.execute(
+            text(
+                "INSERT INTO users (id, email, locale, name) "
+                "VALUES (:id, :email, :locale, 'Test Person')"
+            ),
+            [
+                {"id": user, "email": email_of(user), "locale": locale}
+                for user, locale in (
+                    (people.only_a, None),
+                    (people.only_b, None),
+                    (people.both, "nl"),
+                )
+            ],
+        )
+        for tenant, members in (
+            (a, ((people.only_a, "worker"), (people.both, "owner"))),
+            (b, ((people.only_b, "worker"), (people.both, "worker"))),
+        ):
+            conn.execute(text("SELECT set_config('app.tenant_id', :t, true)"), {"t": str(tenant)})
+            conn.execute(
+                text("INSERT INTO memberships (tenant_id, user_id, role) VALUES (:t, :u, :r)"),
+                [{"t": tenant, "u": user, "r": role} for user, role in members],
+            )
     yield people
     # First, and as the migrate role: bookings reference memberships (no ON DELETE), clients and
     # services, so they must go before any of the three. The app role has no DELETE on them.
@@ -957,6 +1173,7 @@ def people(migrate_engine: Engine, bound: None) -> Iterator[People]:
         delete_clients(conn, (a, b))
         delete_services(conn, (a, b))
         delete_payment_accounts(conn, (a, b))
+        delete_billing(conn, (a, b))
         conn.execute(text("DELETE FROM tenants WHERE id IN (:a, :b)"), {"a": a, "b": b})
 
 
@@ -990,6 +1207,17 @@ def image(fmt: str, size: tuple[int, int], **kw: object) -> bytes:
     return buf.getvalue()
 
 
+def mpo(main: tuple[int, int] | Image.Image, **kw: object) -> bytes:
+    """An MPO as a phone saves an HDR photo (ZIF-246): the main image (red when only its size is
+    given), then a gain map (blue, a quarter of its size)."""
+    if isinstance(main, tuple):
+        main = Image.new("RGB", main, "red")
+    gain_map = Image.new("RGB", (main.width // 4, main.height // 4), "blue")
+    buf = io.BytesIO()
+    main.save(buf, "MPO", save_all=True, append_images=[gain_map], **kw)
+    return buf.getvalue()
+
+
 def upload(
     s3: S3Client, tenant: uuid.UUID, data: bytes, content_type: str = "application/octet-stream"
 ) -> uuid.UUID:
@@ -1019,7 +1247,8 @@ def fake_stripe(monkeypatch: pytest.MonkeyPatch) -> FakeGateway:
         finally:
             fake.open_sessions -= 1
 
-    # The routes' dependencies (auth) and the payments code: where a session could be held open.
-    for module in (auth, payments):
+    # The routes' dependencies (auth), the payments and billing code: where a session could be held
+    # open.
+    for module in (auth, payments, billing, entitlements):
         monkeypatch.setattr(module, "tenant_context", counted)
     return fake

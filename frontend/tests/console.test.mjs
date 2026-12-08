@@ -3,7 +3,7 @@
 process.env.TZ = "America/Sao_Paulo";
 
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { describe, test } from "node:test";
 
 import {
@@ -12,6 +12,7 @@ import {
   bookingPageAddress,
   canAnswerRequests,
   canEditHours,
+  clientLabel,
   dateLocale,
   guardedWrite,
   navFor,
@@ -25,29 +26,42 @@ import {
   writeOutcome,
 } from "../lib/console.ts";
 
+const workerPlan = { values: { worker_permissions: true } };
+
 describe("canAnswerRequests (ZIF-143)", () => {
   test("an owner always answers; a worker only while the business allows it", () => {
-    assert.equal(canAnswerRequests("owner", false), true);
-    assert.equal(canAnswerRequests("worker", true), true);
-    assert.equal(canAnswerRequests("worker", false), false);
+    assert.equal(canAnswerRequests("owner", false, workerPlan), true);
+    assert.equal(canAnswerRequests("worker", true, workerPlan), true);
+    assert.equal(canAnswerRequests("worker", false, workerPlan), false);
   });
 });
 
 describe("canEditHours", () => {
   test("guard: an owner always may, self or not", () => {
-    assert.equal(canEditHours("owner", true, false), true);
-    assert.equal(canEditHours("owner", false, false), true);
-    assert.equal(canEditHours("owner", false, true), true);
+    assert.equal(canEditHours("owner", true, false, workerPlan), true);
+    assert.equal(canEditHours("owner", false, false, workerPlan), true);
+    assert.equal(canEditHours("owner", false, true, workerPlan), true);
   });
 
   test("fence: a worker may only edit their own hours, never anyone else's", () => {
-    assert.equal(canEditHours("worker", false, true), false, "someone else's hours, even with the setting on");
+    assert.equal(canEditHours("worker", false, true, workerPlan), false, "someone else's hours, even with the setting on");
   });
 
   test("fence: a worker's own hours still need the setting on", () => {
-    assert.equal(canEditHours("worker", true, false), false);
-    assert.equal(canEditHours("worker", true, true), true);
+    assert.equal(canEditHours("worker", true, false, workerPlan), false);
+    assert.equal(canEditHours("worker", true, true, workerPlan), true);
   });
+});
+
+describe("worker permissions follow the plan (ZIF-298)", () => {
+  for (const entitlements of [null, { values: {} }, { values: { worker_permissions: false } }, { values: { worker_permissions: 1 } }]) {
+    test(`stored permissions cannot enable worker actions with ${JSON.stringify(entitlements)}`, () => {
+      assert.equal(canAnswerRequests("worker", true, entitlements), false);
+      assert.equal(canEditHours("worker", true, true, entitlements), false);
+      assert.equal(canAnswerRequests("owner", true, entitlements), true);
+      assert.equal(canEditHours("owner", false, true, entitlements), true);
+    });
+  }
 });
 
 describe("needsName", () => {
@@ -357,5 +371,41 @@ describe("stickyHeight (ZIF-144)", () => {
     assert.match(top, /var\(--topbar-height\b/);
     assert.match(bottom, /var\(--bottombar-height\b/);
     assert.match(bottom, /var\(--savebar-height\b/);
+  });
+});
+
+describe("clientLabel (ZIF-58)", () => {
+  // An erased client's booking keeps client_name "" (the API pins the pair): the console must
+  // never print that blank, and every client name it shows goes through this one rule.
+  test("an erased client reads as the erased label, not as a blank name", () => {
+    assert.equal(clientLabel({ client_name: "", client_erased: true }, "Erased client"), "Erased client");
+  });
+
+  test("any other client keeps its name", () => {
+    assert.equal(clientLabel({ client_name: "Ana Souza", client_erased: false }, "Erased client"), "Ana Souza");
+  });
+
+  test("the flag decides, not the blank: a name is never swapped while client_erased is false", () => {
+    // Wrong implementation killed: `client_name || label`, which would also hide a real name the
+    // API returns blank by mistake instead of letting the contract test catch it.
+    assert.equal(clientLabel({ client_name: "", client_erased: false }, "Erased client"), "");
+  });
+
+  test("every language has the label, in sentence case and without an em dash", () => {
+    const labels = Object.fromEntries(
+      ["en", "nl", "pt"].map((l) => [l, JSON.parse(readFileSync(new URL(`../messages/${l}.json`, import.meta.url), "utf8")).Console.clients.erased]),
+    );
+    assert.deepEqual(labels, { en: "Erased client", nl: "Gewiste klant", pt: "Cliente apagado" });
+    for (const label of Object.values(labels)) assert.ok(!label.includes("\u2014"));
+  });
+
+  test("fence: no console screen prints client_name itself", () => {
+    // Wrong implementation killed: a screen (calendar, detail, queue, agenda, the time-off
+    // in-the-way list) that renders `booking.client_name` and so shows an erased client as a blank.
+    const root = new URL("../app/", import.meta.url);
+    const offenders = readdirSync(root, { recursive: true })
+      .filter((f) => /\.tsx?$/.test(f))
+      .filter((f) => /\.client_name\b/.test(readFileSync(new URL(f, root), "utf8")));
+    assert.deepEqual(offenders, []);
   });
 });

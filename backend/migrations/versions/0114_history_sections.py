@@ -1,25 +1,25 @@
 """A person's history in two sections: what is still to come, soonest first, and the rest (ZIF-146).
 
-own_bookings_in is own_bookings (0075) for one section at a time, so "Your bookings" shows the next
+own_bookings_in is own_bookings (0113) for one section at a time, so "Your bookings" shows the next
 booking first from its first page, however many lie ahead (PR 6 fold). The API pages
 newest first otherwise, and with more than a page of bookings ahead the next one sat on a later
 page. Upcoming: still standing (pending, awaiting payment, confirmed) and not ended yet, one in
 progress included, soonest first, after the cursor. Past: everything else, newest first, before
 the cursor. The server decides the sections; the page only shows them.
 
-Same key, same walk, same columns and hiding rules as 0075's own_bookings, which stays as it is for
+Same key, same walk, same columns and hiding rules as 0113's own_bookings, which stays as it is for
 the release still running (its history route calls it); this is a second function, so nothing the
 running release reads changes. USABLE is 0057's, verbatim (tests/test_migrations.py). The downgrade
-drops it, leaving 0075 as it was.
+drops it, leaving 0113 as it was.
 
-Revision ID: 0076
-Revises: 0075
+Revision ID: 0114
+Revises: 0113
 """
 
 from alembic import op
 
-revision = "0076"
-down_revision = "0075"
+revision = "0114"
+down_revision = "0113"
 branch_labels = None
 depends_on = None
 
@@ -34,7 +34,7 @@ USABLE = """s.id_hash = p_id_hash AND s.expires_at > now()
           SELECT FROM sessions b WHERE b.id_hash = s.started_by AND b.expires_at > now()
             AND b.last_seen_at > now() - interval '7 days'))"""
 
-# One business's bookings this account placed, as 0075's own_bookings selects and hides them.
+# One business's bookings this account placed, as 0113's own_bookings selects and hides them.
 ROWS = """
       SELECT n.name, n.slug, b.starts_at, b.ends_at, b.status, b.service_name,
              b.price_amount_minor, b.price_currency, b.worker_display_name,

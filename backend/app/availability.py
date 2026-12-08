@@ -31,6 +31,12 @@ def buffer_for(duration_minutes: int, override: int | None, pct: int) -> int:
     return override if override is not None else -(-duration_minutes * pct // 100)
 
 
+def booking_buffer(starts_at: datetime, ends_at: datetime, override: int | None, pct: int) -> int:
+    """The gap an existing booking keeps after it, from its own length: what member_slots blocks
+    and what the calendar draws (ZIF-174), so the two cannot drift."""
+    return buffer_for((ends_at - starts_at) // timedelta(minutes=1), override, pct)
+
+
 def merged(intervals: Iterable[Interval]) -> list[Interval]:
     """Sorted, with overlapping or touching intervals joined."""
     out: list[Interval] = []
@@ -109,10 +115,7 @@ def member_slots(
     blocked = merged(
         [
             *time_off,
-            *(
-                (s, e + timedelta(minutes=buffer_for((e - s) // timedelta(minutes=1), o, pct)))
-                for s, e, o in booked
-            ),
+            *((s, e + timedelta(minutes=booking_buffer(s, e, o, pct))) for s, e, o in booked),
         ]
     )
     length = timedelta(minutes=duration)
@@ -339,13 +342,14 @@ def offered(
 
 
 # member_id narrows it to one worker, so an unassigned or unknown member_id yields no candidates in
-# this one query, never a 404 (no membership probing).
+# this one query, never a 404 (no membership probing). A member paused past the plan's places
+# (ZIF-78) is no candidate: they cannot sign in to see the booking.
 CANDIDATES = text("""
 SELECT w.member_id, m.display_name, w.weekday, w.starts_at, w.ends_at
 FROM working_hours w JOIN service_workers s
   ON s.tenant_id = w.tenant_id AND s.member_id = w.member_id
 JOIN memberships m ON m.tenant_id = w.tenant_id AND m.id = w.member_id
-WHERE s.service_id = :service_id AND m.role <> 'removed'
+WHERE s.service_id = :service_id AND m.role <> 'removed' AND m.access_paused_at IS NULL
   AND (CAST(:member_id AS uuid) IS NULL OR w.member_id = :member_id)
 """)
 
@@ -439,7 +443,7 @@ def read_availability(
         # ZIF-145. After the range check (422 invalid_range must still win over an unpublished
         # page: F10) and before any further read, so an unpublished business never computes or
         # leaks a single slot.
-        if not settings.published:
+        if not settings.published or business_settings.suspended(db):
             raise ApiError(404, "not_found")
         return compute(db, service, service_id, member_id, from_, to, settings)
 
