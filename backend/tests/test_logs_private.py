@@ -977,16 +977,22 @@ def test_the_retention_sweep_never_logs_what_it_deletes(
     direct = log_lines()[seeded:]
 
     # A worker iteration as ziftbook_app: the sweep fails (42501) and the invalid hold errs.
-    monkeypatch.setattr(worker_module, "POLL_SECONDS", 0.05)
     monkeypatch.setattr(bookings, "sweep", lambda: 0)
 
     async def one_iteration() -> None:
         stop = asyncio.Event()
         hold = retention.parse_hold("0", datetime.now().date())
+        worker_start = len(log_lines())
         task = asyncio.create_task(worker_module.work({}, None, stop, hold))
-        await asyncio.sleep(0.5)
-        stop.set()
-        await asyncio.wait_for(task, 5)
+        try:
+            async with asyncio.timeout(10):
+                while not any(
+                    line["msg"] == "retention sweep failed" for line in log_lines()[worker_start:]
+                ):
+                    await asyncio.sleep(0.01)
+        finally:
+            stop.set()
+            await asyncio.wait_for(task, 5)
 
     asyncio.run(one_iteration())
 
@@ -994,7 +1000,6 @@ def test_the_retention_sweep_never_logs_what_it_deletes(
     dumped = json.dumps(lines)
     for value in never:
         assert value not in dumped, value
-    # ZIF-286: the timed worker window may log "retention swept" too; count only the direct two.
     swept = [line for line in direct if line["msg"] == "retention swept"]
     assert len(swept) == 2 and swept[1]["hold_until"] == "0"
     failed = [line for line in lines if line["msg"] == "retention sweep failed"]
