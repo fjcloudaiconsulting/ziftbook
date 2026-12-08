@@ -5,8 +5,9 @@ import { personalPage } from "./personal-pages.ts";
 
 export { OTHER_ROUTES, PERSONAL_ROUTES, personalPage } from "./personal-pages.ts";
 
-/** `true` enforces the policy. Anything else sends it report-only: browsers report what it would block,
- * and block nothing. Read once, when the server starts. */
+/** `true` enforces the policy everywhere. Otherwise, the booking, checkout, manage, invite and account
+ * pages still enforce unless CSP_PERSONAL_REPORT_ONLY is true. Other pages report only.
+ * Read once, when the server starts. */
 export const CSP_ENFORCE = process.env.ZIF_CSP_ENFORCE === "true";
 
 /** Emergency switch (ZIF-146): `true` sends the personal pages' policy report-only again, as every other page's,
