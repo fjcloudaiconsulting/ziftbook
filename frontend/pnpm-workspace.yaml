@@ -4,3 +4,9 @@ allowBuilds:
   unrs-resolver: false
   "@parcel/watcher": false
   "@swc/core": false
+
+overrides:
+  # The schema parser pins js-yaml 4.2.0. Use a patched 4.x release for Dependabot alerts 1, 2, and 3.
+  "@hey-api/json-schema-ref-parser>js-yaml@4.2.0": "^4.3.2"
+  # TypeScript ESTree requires minimatch 10.x. Use the first patched release for Dependabot alert 12.
+  "@typescript-eslint/typescript-estree>minimatch@^10.0.0": "11.0.1"
