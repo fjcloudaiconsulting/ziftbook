@@ -1,11 +1,19 @@
 // The pages' Content-Security-Policy (ZB-12). proxy.ts sends it on every page with a fresh nonce; Next puts
 // that nonce on its own scripts, and next/script gets it from the layout (app/[locale]/_ui/nonce.tsx).
 
-/** `true` enforces the policy. Anything else sends it report-only: browsers report what it would block,
- * and block nothing. Read once, when the server starts. */
+import { personalPage } from "./personal-pages.ts";
+
+export { OTHER_ROUTES, PERSONAL_ROUTES, personalPage } from "./personal-pages.ts";
+
+/** `true` enforces the policy everywhere. Otherwise, the booking, checkout, manage, invite and account
+ * pages still enforce unless CSP_PERSONAL_REPORT_ONLY is true. Other pages report only.
+ * Read once, when the server starts. */
 export const CSP_ENFORCE = process.env.ZIF_CSP_ENFORCE === "true";
 
-export const CSP_HEADER = CSP_ENFORCE ? "Content-Security-Policy" : "Content-Security-Policy-Report-Only"; // i18n-allow: Standard HTTP header names, identical in every language.
+/** Emergency switch (ZIF-146): `true` sends the personal pages' policy report-only again, as every other page's,
+ * without a build, should the enforced policy ever block a payment or the challenge in production. Anything else
+ * (the default) enforces it there. Read once, when the server starts. */
+export const CSP_PERSONAL_REPORT_ONLY = process.env.ZIF_CSP_PERSONAL_REPORT_ONLY === "true";
 
 /** The name the policies' `report-to` uses for the `Reporting-Endpoints` entry proxy.ts sends. */
 export const REPORT_GROUP = "csp";
@@ -66,6 +74,32 @@ export function cspStartupFields(
     fields: { csp: enforce ? "enforce" : "report-only", csp_reports: url ? "on" : "off" },
     refused: Boolean(raw) && url === null,
   };
+}
+
+/** Whether this page's policy is enforced: every personal page, unless the emergency switch is on, and every page
+ * when ZIF_CSP_ENFORCE is. */
+export function enforcedFor(
+  pathname: string,
+  locales: readonly string[],
+  personalReportOnly: boolean = CSP_PERSONAL_REPORT_ONLY,
+): boolean {
+  return CSP_ENFORCE || (personalPage(pathname, locales) && !personalReportOnly);
+}
+
+/** The policy header a page gets (enforcedFor). */
+export function cspHeaderFor(
+  pathname: string,
+  locales: readonly string[],
+  personalReportOnly: boolean = CSP_PERSONAL_REPORT_ONLY,
+): string {
+  return enforcedFor(pathname, locales, personalReportOnly) ? "Content-Security-Policy" : "Content-Security-Policy-Report-Only"; // i18n-allow: Standard HTTP header names.
+}
+
+/** Sent report-only beside the enforced policy on personal pages: browsers report every DOM sink that
+ * takes a plain string (innerHTML and kin), so the pages can be made Trusted Types clean before it is
+ * enforced there. */
+export function trustedTypesReportOnly(reportUrl: string | null): string {
+  return ["require-trusted-types-for 'script'", ...reportingDirectives(reportUrl)].join("; "); // i18n-allow: CSP directive syntax interpreted by browsers.
 }
 
 /** 128 random bits, base64: a page's nonce, never reused. */
