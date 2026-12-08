@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.47.1](https://github.com/fjcloudaiconsulting/ziftbook/compare/v0.47.0...v0.47.1) (2026-12-08)
+
+
+### Bug Fixes
+
+* **deps:** update dependency cryptography to v51 ([#491](https://github.com/fjcloudaiconsulting/ziftbook/issues/491)) ([4f38bd1](https://github.com/fjcloudaiconsulting/ziftbook/commit/4f38bd1b2957111be75ef8b684313e06c0df19c6))
+* **deps:** update dependency fastapi to v0.165.0 ([#487](https://github.com/fjcloudaiconsulting/ziftbook/issues/487)) ([2787c32](https://github.com/fjcloudaiconsulting/ziftbook/commit/2787c3220be4c4d83ec28fd853e28e7fcf966c65))
+* **deps:** update dependency uvicorn to v0.55.0 ([#488](https://github.com/fjcloudaiconsulting/ziftbook/issues/488)) ([0605b53](https://github.com/fjcloudaiconsulting/ziftbook/commit/0605b5318a32cf98129e8bed7a2c0aa01246c3b3))
+* **deps:** update npm non-major ([#489](https://github.com/fjcloudaiconsulting/ziftbook/issues/489)) ([e4912b3](https://github.com/fjcloudaiconsulting/ziftbook/commit/e4912b3267b38e2a39b702b9afa4d994aa40cac0))
+* **deps:** update opentelemetry ([#490](https://github.com/fjcloudaiconsulting/ziftbook/issues/490)) ([2262dfe](https://github.com/fjcloudaiconsulting/ziftbook/commit/2262dfe5ca858bc7e3ccd060e33464ff7470f64a))
+* **deps:** update python non-major ([#484](https://github.com/fjcloudaiconsulting/ziftbook/issues/484)) ([c75d805](https://github.com/fjcloudaiconsulting/ziftbook/commit/c75d805578d148fe1dbdbafce5581b3c98619cee))
+
 ## [0.47.0](https://github.com/fjcloudaiconsulting/ziftbook/compare/v0.46.1...v0.47.0) (2026-11-26)
 
 
