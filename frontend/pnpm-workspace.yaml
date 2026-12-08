@@ -8,5 +8,7 @@ allowBuilds:
 overrides:
   # The schema parser pins js-yaml 4.2.0. Use a patched 4.x release for Dependabot alerts 1, 2, and 3.
   "@hey-api/json-schema-ref-parser>js-yaml@4.2.0": "^4.3.2"
+  # Hey API Shared pins cross-spawn 7.0.6. Use a patched 7.x release for Dependabot alerts 13, 15, and 16.
+  "@hey-api/shared>cross-spawn@7.0.6": "7.1.2"
   # TypeScript ESTree requires minimatch 10.x. Use a patched release for Dependabot alerts 12 and 14.
   "@typescript-eslint/typescript-estree>minimatch@^10.0.0": "11.0.8"
