@@ -1,12 +1,13 @@
 """A migration's downgrade must undo exactly what its upgrade did, grants included."""
 
 import importlib.util
+import json
 import os
 import re
 import uuid
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import Any
 from urllib.parse import urlencode
 
@@ -21,17 +22,20 @@ from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import NullPool
 
-from app import auth
+from app import auth, business_settings
 from app.db import tenant_context
 from tests.conftest import (
     ADMIN_DATABASE_URL,
     API_DIR,
     People,
+    add_user,
     delete_bookings,
     end_membership,
     member_id,
+    migrate_tenant_context,
 )
 from tests.test_bookings_db import insert_booking, seed_service
+from tests.test_second_factor_db import PASS, enrolled, half_session, wrong
 
 COLUMNS = text("SELECT column_name FROM information_schema.columns WHERE table_name = 'tenants'")
 TABLE_PRIVILEGE = "SELECT has_table_privilege('ziftbook_app', 'tenants', :priv)"
@@ -195,8 +199,13 @@ def test_downgrading_and_upgrading_0024_restores_the_tables_and_their_grants(
         # the GRANTs, and a downgrade/upgrade that lost them breaks every read and every write.
         assert conn.scalar(text("SELECT has_table_privilege('ziftbook_app', 'consents', 'SELECT')"))
         assert conn.scalar(text("SELECT has_table_privilege('ziftbook_app', 'clients', 'SELECT')"))
-        assert conn.scalar(text("SELECT has_table_privilege('ziftbook_app', 'clients', 'INSERT')"))
-        assert conn.scalar(text("SELECT has_table_privilege('ziftbook_app', 'clients', 'UPDATE')"))
+        # Column lists since 0063 (ZIF-58): every column the app writes, never erased_at.
+        assert conn.scalar(
+            text("SELECT has_column_privilege('ziftbook_app', 'clients', 'name', 'INSERT')")
+        )
+        assert conn.scalar(
+            text("SELECT has_column_privilege('ziftbook_app', 'clients', 'name', 'UPDATE')")
+        )
 
 
 ADD_JOB = """
@@ -409,8 +418,10 @@ def test_downgrading_and_upgrading_0027_restores_both_thresholds(
                 ), (column, privilege)
         # The snapshot is written once and never updated: immutability as a privilege, the way
         # booking_events' append-only shape is. Exactly these columns, no others.
-        # ZIF-146 (0058): booked_as is written once too.
-        assert sorted(conn.scalars(NO_UPDATE)) == sorted((*SNAPSHOT, *EVIDENCE, "booked_as"))
+        # ZIF-146 (0058): booked_as is written once too, and ZIF-62's (0102) payment snapshot.
+        assert sorted(conn.scalars(NO_UPDATE)) == sorted(
+            (*SNAPSHOT, *EVIDENCE, "booked_as", "payment_rule", "payment_due_minor")
+        )
 
 
 # F20 (T8) - 0027 REFUSES on a non-empty bookings table. That refusal is the feature: ZIF-55 is
@@ -1130,6 +1141,27 @@ def test_0039_round_trips_second_factors(
         assert tuple(conn.execute(RESOLVE_GRANTS).one()) == (True, False)
 
 
+# ZIF-284 fence. Kills: a downgrade that changes a table's grants before it holds the table's lock.
+# A vacuum of that table started in between waits for the migration's transaction (to update the
+# table's pg_class row), the migration's ALTER waits for the vacuum: a deadlock (0057's on CI).
+@pytest.mark.parametrize(
+    ("name", "table"),
+    [
+        ("0013_business_country.py", "tenants"),
+        ("0057_account_sessions.py", "users"),
+        ("0063_clients_erased_at.py", "clients"),
+    ],
+)
+def test_a_downgrade_that_regrants_a_table_locks_it_first(
+    name: str, table: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = migration(name)
+    executed: list[str] = []
+    monkeypatch.setattr(module, "op", SimpleNamespace(execute=executed.append))
+    module.downgrade()
+    assert executed[0] == f"LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE"
+
+
 # ZIF-71 PR1 guard: the downgrade's resolve_admin_session is 0037's text verbatim.
 def test_0039_restores_0037s_resolve_admin_session() -> None:
     old = migration("0037_admin_sessions.py").FUNCTIONS["resolve_admin_session(bytea)"]
@@ -1302,7 +1334,7 @@ PAYMENT_CHECKS: list[tuple[str, dict[str, Any]]] = [
     ("ck_booking_payments_fee_mode", {"fee_mode": "x"}),
     ("ck_booking_payments_application_fee_minor", {"application_fee_minor": -1}),
     ("ck_booking_payments_stripe_fee_minor", {"stripe_fee_minor": 2501}),
-    ("ck_booking_payments_fee_needs_mode_2", {"application_fee_minor": 5}),
+    ("ck_booking_payments_fee_only_on_pay", {"application_fee_minor": 5}),
     ("ck_booking_payments_status", {"status": "x"}),
     (
         "ck_booking_payments_refunded_minor",
@@ -1329,7 +1361,8 @@ def test_0044_round_trips_booking_payments(
     finally:
         command.upgrade(cfg, "head")
     with migrate_engine.connect() as conn:
-        assert tuple(conn.execute(BOOKING_PAYMENTS).one()) == (True, 1)
+        # 0102 (ZIF-62) moved the payment's key to the booking's payment_due_minor.
+        assert tuple(conn.execute(BOOKING_PAYMENTS).one()) == (True, 0)
         assert (
             conn.scalar(
                 text("SELECT has_table_privilege('ziftbook_app', 'booking_payments', 'DELETE')")
@@ -1366,7 +1399,7 @@ def test_0044_round_trips_booking_payments(
                 got = conn.scalar(text(PAYMENT_GRANT), {"c": column, "p": privilege})
                 assert got is expected, (column, privilege)
 
-    booking_id = _seed_booking(people)
+    booking_id = _seed_booking(people, migrate_engine)
     for constraint, change in PAYMENT_CHECKS:
         row = {**GOOD_PAYMENT, **change}
         with pytest.raises(IntegrityError) as raised:
@@ -1382,12 +1415,14 @@ def test_0044_round_trips_booking_payments(
     _insert_payment(migrate_engine, people, booking_id, {**GOOD_PAYMENT, "intent_id": "pi_two"})
 
 
-def _seed_booking(people: People) -> uuid.UUID:
+def _seed_booking(people: People, migrate_engine: Engine | None = None, days: int = 3) -> uuid.UUID:
+    """A merchant booking; with migrate_engine, given the payment snapshot (0102) a payment of its
+    full price needs."""
     from tests.test_bookings_db import book
     from tests.test_clients_db import seed_client
 
-    start = datetime.now(UTC) + timedelta(days=3)
-    return book(
+    start = datetime.now(UTC) + timedelta(days=days)
+    booking_id = book(
         people.a,
         client_id=seed_client(people.a, email=f"{uuid.uuid4().hex}@example.com"),
         worker_id=member_id(people.a, people.both),
@@ -1395,6 +1430,16 @@ def _seed_booking(people: People) -> uuid.UUID:
         starts_at=start,
         ends_at=start + timedelta(minutes=30),
     )
+    if migrate_engine is not None:
+        with migrate_tenant_context(migrate_engine, people.a) as conn:
+            conn.execute(
+                text(
+                    "UPDATE bookings SET payment_rule = 'choice', "
+                    "payment_due_minor = price_amount_minor WHERE id = :id"
+                ),
+                {"id": booking_id},
+            )
+    return booking_id
 
 
 def _insert_payment(
@@ -1606,6 +1651,8 @@ INSERTABLE = {
     "client_message",
     "checkout_hash",
     "booked_as",  # ZIF-146 (0058): the account that placed it, INSERT only
+    "payment_rule",  # ZIF-62 (0102): the payment snapshot, INSERT only
+    "payment_due_minor",
 }
 
 
@@ -1630,7 +1677,7 @@ def test_0047_round_trips_the_booking_evidence_grants(
         grants = conn.execute(EVIDENCE_GRANTS).all()
         assert {column for column, _, update in grants if update} == UPDATABLE
         assert {column for column, insert, _ in grants if insert} == INSERTABLE
-        assert tuple(conn.execute(EVIDENCE_GUARD).one()) == (False, False, 26, True, True)
+        assert tuple(conn.execute(EVIDENCE_GUARD).one()) == (False, False, 28, True, True)
         assert tuple(conn.execute(STATUS_GUARD_FUNCTION).one()) == (
             False,
             ["search_path=pg_catalog, public, pg_temp"],
@@ -1911,8 +1958,9 @@ def test_0054_round_trips_the_app_roles_membership_insert_and_update(
         command.upgrade(cfg, "head")
     with migrate_engine.connect() as conn:
         assert conn.scalar(MEMBERSHIP_GRANTS) == "SELECT"
+        # ZIF-78 (0104) adds keeps_access.
         assert conn.scalar(MEMBERSHIP_COLUMN_GRANTS) == (
-            "display_name UPDATE, removed_at UPDATE, role UPDATE"
+            "display_name UPDATE, keeps_access UPDATE, removed_at UPDATE, role UPDATE"
         )
 
 
@@ -2050,6 +2098,436 @@ def test_0053_round_trips_the_invite_token_guard(
         )
 
 
+# ZIF-234 (0069): the three second-factor definers 0069 replaces, and what a failure count is.
+FAILURE_DEFINERS = (
+    "pass_second_factor(bytea,bytea,bigint)",
+    "use_recovery_code(bytea,bytea)",
+    "confirm_totp_enrolment(bytea,bytea,bigint,bytea[])",
+)
+DEFINER_STATE = text("""
+SELECT pg_get_functiondef(p.oid) AS definition, p.prosrc, pg_get_function_result(p.oid) AS result,
+       p.proowner::regrole::text AS owner,
+       has_function_privilege('ziftbook_app', p.oid, 'EXECUTE') AS app,
+       has_function_privilege('public', p.oid, 'EXECUTE') AS public, p.prosecdef, p.proconfig
+FROM pg_proc p WHERE p.oid = to_regprocedure(:signature)
+""")
+DEFINER_ACCESS = (
+    "ziftbook_migrate",
+    True,
+    False,
+    True,
+    ["search_path=pg_catalog, public, pg_temp"],
+)
+FAILURE_COLUMNS = text("""
+SELECT count(*) FROM information_schema.columns
+WHERE table_name = 'second_factors' AND column_name IN ('failures_leaked_at', 'failures_since_pass')
+""")
+FAILURE_STATE = text("""
+SELECT failed_attempts, failures_since_pass,
+       failures_leaked_at > now() - interval '1 minute' AS anchored_now,
+       failures_leaked_at IS NULL AS unanchored
+FROM second_factors WHERE user_id = :u
+""")
+
+
+def dollar_body(definition: str) -> str:
+    """What Postgres stores as prosrc: the text between `AS $$` and the last `$$`."""
+    return definition.split("AS $$", 1)[1].rsplit("$$", 1)[0]
+
+
+def seed_failures(
+    migrate_engine: Engine, columns: str, values: str, *, confirmed: bool
+) -> uuid.UUID:
+    """A second_factors row with those columns; confirmed (an enrolled factor, the rows
+    pass_second_factor reads) or an enrolment begun and not confirmed."""
+    if confirmed:
+        columns += ", confirmed_at, secret_ct, proof_hash"
+        values += ", now(), decode('00', 'hex'), sha256(decode('00', 'hex'))"
+    user_id = add_user(migrate_engine)
+    with migrate_engine.begin() as conn:
+        conn.execute(
+            text(f"INSERT INTO second_factors (user_id, {columns}) VALUES (:u, {values})"),
+            {"u": user_id},
+        )
+    return user_id
+
+
+# ZIF-234 FENCE (0069). Wrong impl: a downgrade that leaves a column, restores a drifted body,
+# keeps a leaky count the old functions would read as consecutive failures, or lowers a pending
+# enrolment's count of wrong confirm codes; an upgrade whose backfill starts no leak or loses the
+# report; a CREATE OR REPLACE that changes an owner, a grant, SECURITY DEFINER or search_path; or
+# new bodies an API connection that already ran the old ones cannot use. Injected by deleting the
+# downgrade's count UPDATE, then its `confirmed_at IS NOT NULL`, then the backfill, then
+# `SECURITY DEFINER` from one new header, then by restoring 0039's text with one character changed.
+def test_0069_round_trips_the_failure_budget(
+    app_engine: Engine, migrate_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = lock_timeout_config(monkeypatch)
+    old_bodies = migration("0039_admin_second_factor.py").FUNCTIONS
+    with migrate_engine.connect() as conn:
+        at_head = {
+            sig: conn.execute(DEFINER_STATE, {"signature": sig}).one() for sig in FAILURE_DEFINERS
+        }
+    for row in at_head.values():
+        assert tuple(row)[3:] == DEFINER_ACCESS
+    # (count, since the last pass, confirmed) at head -> the count 0039's functions get after the
+    # downgrade. Unconfirmed: a pending enrolment's wrong confirm codes, which stay counted.
+    downgraded = {
+        (6, 2, True): 2,
+        (3, 5, True): 3,
+        (10, 3, True): 10,
+        (0, 0, True): 0,
+        (7, 0, False): 7,
+    }
+    seeded = {
+        key: seed_failures(
+            migrate_engine,
+            "failed_attempts, failures_since_pass, failures_leaked_at",
+            f"{key[0]}, {key[1]}, now()",
+            confirmed=key[2],
+        )
+        for key in downgraded
+    }
+    e = enrolled(app_engine, migrate_engine)
+    old_conn = app_engine.connect()
+    try:
+        command.downgrade(cfg, migration("0069_second_factor_failures_leak.py").down_revision)
+        with migrate_engine.connect() as conn:
+            assert conn.scalar(FAILURE_COLUMNS) == 0
+            for sig in FAILURE_DEFINERS:
+                row = conn.execute(DEFINER_STATE, {"signature": sig}).one()
+                assert row.prosrc == dollar_body(old_bodies[sig]), sig
+                assert (row.result, *tuple(row)[3:]) == (at_head[sig].result, *DEFINER_ACCESS)
+            counts = {
+                key: conn.scalar(
+                    text("SELECT failed_attempts FROM second_factors WHERE user_id = :u"),
+                    {"u": user_id},
+                )
+                for key, user_id in seeded.items()
+            }
+        assert counts == downgraded
+        counted = seed_failures(migrate_engine, "failed_attempts", "4", confirmed=True)
+        locked = seed_failures(migrate_engine, "failed_attempts", "10", confirmed=True)
+        session = half_session(app_engine, migrate_engine, e.user_id)
+        # An API connection runs 0039's body before the upgrade, and keeps running afterwards.
+        first = old_conn.execute(PASS, {"id": session, "p": wrong(), "step": None}).one()
+        old_conn.commit()
+        assert tuple(first) == ("failed", 1)
+    finally:
+        command.upgrade(cfg, "head")
+    try:
+        second = old_conn.execute(PASS, {"id": session, "p": wrong(), "step": None}).one()
+        old_conn.commit()
+    finally:
+        old_conn.close()
+    assert tuple(second) == ("failed", 2)
+    with migrate_engine.connect() as conn:
+        for sig in FAILURE_DEFINERS:
+            row = conn.execute(DEFINER_STATE, {"signature": sig}).one()
+            assert row.definition == at_head[sig].definition, sig
+            assert tuple(row)[3:] == DEFINER_ACCESS
+        assert conn.scalar(FAILURE_COLUMNS) == 2
+        state = {
+            name: tuple(conn.execute(FAILURE_STATE, {"u": user_id}).one())
+            for name, user_id in (("counted", counted), ("locked", locked), ("e", e.user_id))
+        }
+    assert state == {
+        "counted": (4, 4, True, False),
+        "locked": (10, 10, True, False),
+        "e": (
+            2,
+            2,
+            True,
+            False,
+        ),  # backfilled at 1, then the new body counted on the old connection
+    }
+
+
+# ZIF-234: 0069's downgrade bodies are 0039's text verbatim, as CREATE OR REPLACE, so the downgrade
+# restores what 0039 wrote, not a drifted copy.
+def test_0069_downgrade_restores_0039s_functions() -> None:
+    old = migration("0039_admin_second_factor.py").FUNCTIONS
+    new = migration("0069_second_factor_failures_leak.py")
+
+    assert new.FUNCTIONS_0039 == {
+        sig: old[sig].replace("CREATE FUNCTION", "CREATE OR REPLACE FUNCTION", 1)
+        for sig in FAILURE_DEFINERS
+    }
+
+
+# ZIF-261 (0083): the attempt is charged by one definer and checked by another.
+CHARGE_DEFINERS = (
+    "charge_second_factor(bytea)",
+    "check_second_factor(bytea,uuid,bytea,bigint)",
+    "charge_totp_enrolment(bytea)",
+    "check_totp_enrolment(bytea,uuid,bytea,bigint,bytea[])",
+)
+CHARGES_COLUMN = text("""
+SELECT count(*) FROM information_schema.columns
+WHERE table_name = 'second_factors' AND column_name = 'charges'
+""")
+
+
+# ZIF-261 FENCE (0083). Wrong impl: a downgrade that leaves the column or a function behind, or
+# keeps a replaced body; an upgrade whose functions run as the caller, search a caller's schema
+# first, are PUBLIC's, or are not the app's to call. Injected by deleting the downgrade's DROP
+# COLUMN, then its install(REPLACED_BEFORE), then `SECURITY DEFINER` from one header, then one
+# REVOKE.
+def test_0083_round_trips_the_charges(
+    migrate_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = lock_timeout_config(monkeypatch)
+    m = migration("0083_count_second_factor_first.py")
+    with migrate_engine.connect() as conn:
+        at_head = {sig: conn.execute(DEFINER_STATE, {"signature": sig}).one() for sig in m.REPLACED}
+    try:
+        command.downgrade(cfg, migration("0083_count_second_factor_first.py").down_revision)
+        with migrate_engine.connect() as conn:
+            assert conn.scalar(CHARGES_COLUMN) == 0
+            gone = [
+                conn.scalar(text("SELECT to_regprocedure(:s)"), {"s": sig})
+                for sig in CHARGE_DEFINERS
+            ]
+            for sig, body in m.REPLACED_BEFORE.items():
+                row = conn.execute(DEFINER_STATE, {"signature": sig}).one()
+                assert row.prosrc == dollar_body(body), sig
+                assert tuple(row)[3:] == DEFINER_ACCESS, sig
+        assert gone == [None] * len(CHARGE_DEFINERS)
+    finally:
+        command.upgrade(cfg, "head")
+    with migrate_engine.connect() as conn:
+        assert conn.scalar(CHARGES_COLUMN) == 1
+        for sig in CHARGE_DEFINERS:
+            row = conn.execute(DEFINER_STATE, {"signature": sig}).one()
+            assert tuple(row)[3:] == DEFINER_ACCESS, sig
+        for sig in m.REPLACED:
+            row = conn.execute(DEFINER_STATE, {"signature": sig}).one()
+            assert row.definition == at_head[sig].definition, sig
+            assert tuple(row)[3:] == DEFINER_ACCESS, sig
+
+
+# ZIF-261: 0083's downgrade bodies are what 0039 (begin) and 0069 (the others) wrote, verbatim, as
+# CREATE OR REPLACE, so the downgrade restores them, not a drifted copy.
+def test_0083_downgrade_restores_the_replaced_functions() -> None:
+    begin = "begin_totp_enrolment(bytea,bytea,bytea,bytea)"
+    before = {
+        begin: migration("0039_admin_second_factor.py")
+        .FUNCTIONS[begin]
+        .replace("CREATE FUNCTION", "CREATE OR REPLACE FUNCTION", 1),
+        **{
+            sig: body
+            for sig, body in migration("0069_second_factor_failures_leak.py").FUNCTIONS.items()
+            if sig != "pass_second_factor(bytea,bytea,bigint)"
+        },
+    }
+
+    assert migration("0083_count_second_factor_first.py").REPLACED_BEFORE == before
+
+
+BEGIN_ENROLMENT = "begin_totp_enrolment(bytea,bytea,bytea,bytea)"
+
+
+# ZIF-262: 0084's downgrade body is 0083's, verbatim.
+def test_0084_downgrade_restores_0083s_begin() -> None:
+    assert migration("0084_enrolment_begin_keeps_count.py").FUNCTIONS_0083 == {
+        BEGIN_ENROLMENT: migration("0083_count_second_factor_first.py").REPLACED[BEGIN_ENROLMENT]
+    }
+
+
+# ZIF-262 FENCE (0084). Wrong impl: a downgrade that keeps 0084's body, or a CREATE OR REPLACE that
+# changes the owner, a grant, SECURITY DEFINER or search_path. Injected by deleting the downgrade's
+# install, then `SECURITY DEFINER` from 0084's header.
+def test_0084_round_trips_begin(migrate_engine: Engine, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = lock_timeout_config(monkeypatch)
+    old = migration("0083_count_second_factor_first.py").REPLACED[BEGIN_ENROLMENT]
+    with migrate_engine.connect() as conn:
+        at_head = conn.execute(DEFINER_STATE, {"signature": BEGIN_ENROLMENT}).one()
+    try:
+        command.downgrade(cfg, "0083")
+        with migrate_engine.connect() as conn:
+            row = conn.execute(DEFINER_STATE, {"signature": BEGIN_ENROLMENT}).one()
+        assert row.prosrc == dollar_body(old)
+        assert tuple(row)[3:] == DEFINER_ACCESS
+    finally:
+        command.upgrade(cfg, "head")
+    with migrate_engine.connect() as conn:
+        row = conn.execute(DEFINER_STATE, {"signature": BEGIN_ENROLMENT}).one()
+    assert row.definition == at_head.definition
+    assert tuple(row)[3:] == DEFINER_ACCESS
+
+
+# ZIF-58 (0063): the name checks on clients, erased_at, the tombstone trigger and its function,
+# and the app role's table and column privileges on clients.
+CLIENT_NAME_CHECKS = text("""
+SELECT array_agg(conname ORDER BY conname) FROM pg_constraint
+WHERE conrelid = 'clients'::regclass AND contype = 'c' AND conname LIKE 'ck_clients_name%'
+""")
+ERASED_AT_COLUMN = text("""
+SELECT count(*) FROM information_schema.columns
+WHERE table_schema = 'public' AND table_name = 'clients' AND column_name = 'erased_at'
+""")
+CLIENT_GRANTS = text("""
+SELECT (SELECT string_agg(x.privilege_type, ' ' ORDER BY x.privilege_type)
+        FROM pg_class c, aclexplode(c.relacl) x
+        WHERE c.oid = 'clients'::regclass AND x.grantee = 'ziftbook_app'::regrole),
+       (SELECT string_agg(a.attname || ' ' || x.privilege_type, ', '
+                          ORDER BY a.attname, x.privilege_type)
+        FROM pg_attribute a, aclexplode(a.attacl) x
+        WHERE a.attrelid = 'clients'::regclass AND x.grantee = 'ziftbook_app'::regrole)
+""")
+TOMBSTONE_GUARD = text("""
+SELECT (SELECT pg_get_triggerdef(t.oid) FROM pg_trigger t
+        WHERE t.tgname = 'clients_erased_final' AND t.tgrelid = 'clients'::regclass),
+       to_regprocedure('clients_erased_final()') IS NOT NULL
+""")
+TOMBSTONE_GUARD_FUNCTION = text("""
+SELECT p.prosecdef, p.proconfig, has_function_privilege('public', p.oid, 'EXECUTE')
+FROM pg_proc p WHERE p.oid = to_regprocedure('clients_erased_final()')
+""")
+CHILD_GUARD = text("""
+SELECT array_agg(pg_get_triggerdef(t.oid) ORDER BY t.tgname) FROM pg_trigger t
+WHERE t.tgname IN ('bookings_client_not_erased', 'consents_client_not_erased')
+""")
+CHILD_GUARD_FUNCTION = text("""
+SELECT p.prosecdef, p.proconfig, has_function_privilege('public', p.oid, 'EXECUTE')
+FROM pg_proc p WHERE p.oid = to_regprocedure('clients_erased_children()')
+""")
+CHILD_GUARD_TRIGGERS = [
+    f"CREATE TRIGGER {child}_client_not_erased BEFORE INSERT ON public.{child} FOR EACH ROW"
+    " EXECUTE FUNCTION clients_erased_children()"
+    for child in ("bookings", "consents")
+]
+TOMBSTONE_GUARD_TRIGGER = (
+    "CREATE TRIGGER clients_erased_final BEFORE UPDATE ON public.clients FOR EACH ROW"
+    " WHEN ((old.erased_at IS NOT NULL)) EXECUTE FUNCTION clients_erased_final()"
+)
+# INSERT on every column the app writes; UPDATE on the same less id and tenant_id, which no
+# statement changes (an id rewritten would orphan its client:<id> audit targets and outbox rows).
+CLIENT_INSERTABLE = (
+    "client_note",
+    "email",
+    "id",
+    "internal_note",
+    "locale",
+    "name",
+    "phone",
+    "tenant_id",
+    "user_id",
+)
+CLIENT_UPDATABLE = {"client_note", "email", "internal_note", "locale", "name", "phone", "user_id"}
+CLIENT_COLUMN_GRANTS = ", ".join(
+    f"{column} {privilege}"
+    for column in CLIENT_INSERTABLE
+    for privilege in ("INSERT", "UPDATE")
+    if privilege == "INSERT" or column in CLIENT_UPDATABLE
+)
+
+
+# ZIF-58 F1 FENCE (0063). Wrong impl: a downgrade that leaves the column, the trigger, its function
+# or the column grants behind, or does not put back ck_clients_name_length and the table-level
+# INSERT and UPDATE; an upgrade that GRANTs the column lists without the REVOKE (the table-level
+# INSERT and UPDATE stay, erased_at with them), names a column more or less (UPDATE of id or
+# tenant_id included), or whose triggers fire on live rows, miss bookings or consents, run as
+# their owner, search a caller's schema first, or are PUBLIC's.
+def test_0063_round_trips_the_client_tombstone(
+    migrate_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = lock_timeout_config(monkeypatch)
+    try:
+        command.downgrade(cfg, migration("0063_clients_erased_at.py").down_revision)
+        with migrate_engine.connect() as conn:
+            assert conn.scalar(CLIENT_NAME_CHECKS) == ["ck_clients_name_length"]
+            assert conn.scalar(ERASED_AT_COLUMN) == 0
+            assert tuple(conn.execute(TOMBSTONE_GUARD).one()) == (None, False)
+            assert conn.scalar(CHILD_GUARD) is None
+            assert conn.execute(CHILD_GUARD_FUNCTION).first() is None
+            assert tuple(conn.execute(CLIENT_GRANTS).one()) == ("INSERT SELECT UPDATE", None)
+    finally:
+        command.upgrade(cfg, "head")
+    with migrate_engine.connect() as conn:
+        assert conn.scalar(CLIENT_NAME_CHECKS) == ["ck_clients_name_or_erased"]
+        assert conn.scalar(ERASED_AT_COLUMN) == 1
+        assert tuple(conn.execute(TOMBSTONE_GUARD).one()) == (TOMBSTONE_GUARD_TRIGGER, True)
+        assert conn.scalar(CHILD_GUARD) == CHILD_GUARD_TRIGGERS
+        assert tuple(conn.execute(CHILD_GUARD_FUNCTION).one()) == (
+            False,
+            ["search_path=pg_catalog, public, pg_temp"],
+            False,
+        )
+        assert tuple(conn.execute(TOMBSTONE_GUARD_FUNCTION).one()) == (
+            False,
+            ["search_path=pg_catalog, public, pg_temp"],
+            False,
+        )
+        assert tuple(conn.execute(CLIENT_GRANTS).one()) == ("SELECT", CLIENT_COLUMN_GRANTS)
+
+
+# ZIF-58 (0064): the erase functions, the contact hold table, and who may use them.
+ERASE_FUNCTIONS = text("""
+SELECT to_regprocedure('erase_client_core(uuid,boolean)') IS NOT NULL,
+       to_regprocedure('erase_client(bytea,uuid)') IS NOT NULL,
+       to_regclass('client_erasure_holds') IS NOT NULL,
+       to_regprocedure('client_money_owed(uuid,uuid)') IS NOT NULL
+""")
+ERASE_ACCESS = text("""
+SELECT has_function_privilege('ziftbook_app', 'erase_client(bytea,uuid)', 'EXECUTE'),
+       has_function_privilege('ziftbook_app', 'erase_client_core(uuid,boolean)', 'EXECUTE'),
+       has_function_privilege('ziftbook_worker', 'erase_client_core(uuid,boolean)', 'EXECUTE'),
+       has_any_column_privilege('ziftbook_app', 'client_erasure_holds', 'SELECT'),
+       has_table_privilege('ziftbook_worker', 'client_erasure_holds', 'SELECT'),
+       has_table_privilege('ziftbook_worker', 'client_erasure_holds', 'DELETE'),
+       has_any_column_privilege('ziftbook_worker', 'client_erasure_holds', 'INSERT')
+""")
+
+
+# ZIF-58 FENCE (0064). Wrong impl: a downgrade that leaves either function or the hold table behind;
+# an upgrade that loses the app role's EXECUTE on erase_client, gives it or the worker the core, or
+# lets the API read a hold or the worker insert one.
+def test_0064_round_trips_the_erase_functions(
+    migrate_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = lock_timeout_config(monkeypatch)
+    try:
+        command.downgrade(cfg, "0063")
+        with migrate_engine.connect() as conn:
+            assert tuple(conn.execute(ERASE_FUNCTIONS).one()) == (False, False, False, False)
+    finally:
+        command.upgrade(cfg, "head")
+    with migrate_engine.connect() as conn:
+        assert tuple(conn.execute(ERASE_FUNCTIONS).one()) == (True, True, True, True)
+        assert tuple(conn.execute(ERASE_ACCESS).one()) == (
+            True,
+            False,
+            False,
+            False,
+            True,
+            True,
+            False,
+        )
+
+
+# ZIF-102 (code review, security 6). FENCE. Wrong impl: 0066 without its preflight: a business
+# holding a currency outside the four (possible before 0066, whose check was only three capitals)
+# would pass the NOT VALID check and stop the deploy later at 0067's validation, with a generic
+# constraint error. 0066 refuses first and names the problem.
+def test_0066_refuses_while_a_business_holds_another_currency(
+    migrate_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = lock_timeout_config(monkeypatch)
+    try:
+        command.downgrade(cfg, "0062")
+        with migrate_engine.begin() as conn:
+            conn.execute(text("INSERT INTO tenants (name, currency) VALUES ('Zurich', 'CHF')"))
+        with pytest.raises(DBAPIError, match="hold a currency outside BRL, EUR, GBP and USD"):
+            command.upgrade(cfg, "0066")
+        with migrate_engine.connect() as conn:
+            assert conn.scalar(VERSION) == "0062"
+    finally:
+        with migrate_engine.begin() as conn:
+            conn.execute(text("DELETE FROM tenants WHERE name = 'Zurich' AND currency = 'CHF'"))
+        command.upgrade(cfg, "head")
+
+
 # ZIF-146 guard: 0057's reset_password template, with only the admin line, is 0037's body verbatim,
 # so its downgrade restores what 0037 wrote, not a drifted copy.
 def test_0057_reset_password_is_0037s_plus_one_line() -> None:
@@ -2084,7 +2562,7 @@ def test_0057_round_trips_account_sessions(
         assert tuple(conn.execute(ACCOUNT_OBJECTS).one()) == (True,) * 7
     assert END_ACCOUNT_SESSIONS in at_head
     try:
-        command.downgrade(cfg, "0056")
+        command.downgrade(cfg, migration("0057_account_sessions.py").down_revision)
         with migrate_engine.connect() as conn:
             assert tuple(conn.execute(ACCOUNT_OBJECTS).one()) == (False,) * 7
             assert conn.scalar(RESET_DEF) == at_head.replace(END_ACCOUNT_SESSIONS, "")
@@ -2129,27 +2607,65 @@ SELECT has_column_privilege('ziftbook_app', 'bookings', 'booked_as', 'INSERT'),
 """)
 
 
+ERASE_CORE_STATE = text("""
+SELECT pg_get_functiondef(p.oid), p.proowner::regrole::text, p.prosecdef, p.proconfig,
+       has_function_privilege('public', p.oid, 'EXECUTE'), p.proacl::text
+FROM pg_proc p WHERE p.oid = to_regprocedure('erase_client_core(uuid,boolean)')
+""")
+
+
 # ZIF-146 FENCE. Wrong impl: GRANT UPDATE (booked_as) (an app-role bug could re-attribute a
-# booking to another person's history), or a downgrade that leaves the column or its index.
+# booking to another person's history), or a downgrade that leaves the column or its index; an
+# erase core (ZIF-58, 0064) that keeps booked_as, or a downgrade that leaves the core naming a
+# dropped column or puts back anything but 0064's body, or a re-creation that changes its grants.
 def test_0058_round_trips_booking_provenance(
     migrate_engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cfg = lock_timeout_config(monkeypatch)
+    m = migration("0058_booking_provenance.py")
     with migrate_engine.connect() as conn:
         assert tuple(conn.execute(PROVENANCE_OBJECTS).one()) == (True,) * 4
         assert tuple(conn.execute(BOOKED_AS_PRIVILEGES).one()) == (True, False)
         assert conn.scalar(
             text("SELECT pg_get_indexdef('ix_bookings_booked_as'::regclass)")
         ).endswith("(booked_as) WHERE (booked_as IS NOT NULL)")
+        core_at_head = conn.execute(ERASE_CORE_STATE).one()
+    assert m.BLANK_BOOKINGS in core_at_head[0]
     try:
-        command.downgrade(cfg, "0057")
+        # The core as 0058 left it: a later migration (ZIF-58's 0078) edits it too, and undoes that
+        # on its own way down.
+        command.downgrade(cfg, m.revision)
+        with migrate_engine.connect() as conn:
+            core_at_0058 = conn.execute(ERASE_CORE_STATE).one()
+        assert m.BLANK_BOOKINGS in core_at_0058[0]
+        command.downgrade(cfg, m.down_revision)
         with migrate_engine.connect() as conn:
             assert tuple(conn.execute(PROVENANCE_OBJECTS).one()) == (False,) * 4
+            core = conn.execute(ERASE_CORE_STATE).one()
+        assert "booked_as = NULL" not in core[0]
+        assert core[0] == core_at_0058[0].replace(m.BLANK_BOOKINGS, m.BLANK_BOOKINGS_0064)
+        assert tuple(core)[1:] == tuple(core_at_head)[1:]
     finally:
         command.upgrade(cfg, "head")
     with migrate_engine.connect() as conn:
         assert tuple(conn.execute(PROVENANCE_OBJECTS).one()) == (True,) * 4
         assert tuple(conn.execute(BOOKED_AS_PRIVILEGES).one()) == (True, False)
+        assert tuple(conn.execute(ERASE_CORE_STATE).one()) == tuple(core_at_head)
+    assert tuple(core_at_head)[1:] == (
+        "ziftbook_migrate",
+        True,
+        ["search_path=pg_catalog, public, pg_temp"],
+        False,
+        "{ziftbook_migrate=X/ziftbook_migrate}",
+    )
+
+
+# ZIF-146 guard: the part of the erase core 0058 replaces is 0064's text verbatim, so 0058's
+# upgrade finds it and its downgrade restores what 0064 wrote.
+def test_0058_replaces_0064s_bookings_blank_verbatim() -> None:
+    m = migration("0058_booking_provenance.py")
+    core = migration("0064_erase_client.py").ERASE_CLIENT_CORE
+    assert core.count(m.BLANK_BOOKINGS_0064) == 1
 
 
 # ZIF-146 guard (code review N-1, N-2): the booking re-check and the history (0058) apply exactly
@@ -2208,3 +2724,971 @@ def test_0059_round_trips_account_sign_up(
         assert conn.scalar(MINT_DEF) == at_head
         assert tuple(conn.execute(SIGN_UP_OBJECTS).one()) == (True, True)
         assert list(conn.scalars(MINT_HOLDERS)) == ["ziftbook_migrate", "ziftbook_worker"]
+
+
+WORKER_OWED = text("""
+SELECT has_function_privilege('ziftbook_worker', 'client_money_owed(uuid,uuid)', 'EXECUTE'),
+       has_function_privilege('ziftbook_app', 'client_money_owed(uuid,uuid)', 'EXECUTE')
+""")
+
+
+# ZIF-58 FENCE (0077). Wrong impl: a downgrade that leaves the worker's EXECUTE behind, or an
+# upgrade that grants it to the app role (the worker inherits from it) instead of the worker alone.
+def test_0077_round_trips_the_workers_money_owed(
+    migrate_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = lock_timeout_config(monkeypatch)
+    try:
+        command.downgrade(cfg, migration("0077_worker_reads_money_owed.py").down_revision)
+        with migrate_engine.connect() as conn:
+            assert tuple(conn.execute(WORKER_OWED).one()) == (False, False)
+    finally:
+        command.upgrade(cfg, "head")
+    with migrate_engine.connect() as conn:
+        assert tuple(conn.execute(WORKER_OWED).one()) == (True, False)
+
+
+HOLD_NEEDED = text("""
+SELECT to_regprocedure('client_hold_needed(uuid,uuid)') IS NOT NULL,
+       position('client_hold_needed' IN core) > 0,
+       position('client_money_owed(v_tenant' IN core) > 0
+FROM pg_get_functiondef('erase_client_core(uuid,boolean)'::regprocedure) core
+""")
+HOLD_NEEDED_ACCESS = text("""
+SELECT has_function_privilege('ziftbook_worker', 'client_hold_needed(uuid,uuid)', 'EXECUTE'),
+       has_function_privilege('ziftbook_app', 'client_hold_needed(uuid,uuid)', 'EXECUTE'),
+       has_function_privilege('public', 'client_hold_needed(uuid,uuid)', 'EXECUTE')
+""")
+CORE_POSTURE = text("""
+SELECT prosecdef, proconfig, proowner::regrole::text,
+       has_function_privilege('ziftbook_app', oid, 'EXECUTE'), proacl::text
+FROM pg_proc WHERE oid = 'erase_client_core(uuid,boolean)'::regprocedure
+""")
+CORE_DEFINITION = text("SELECT pg_get_functiondef('erase_client_core(uuid,boolean)'::regprocedure)")
+
+
+def apply_edits(definition: str, edits: tuple[tuple[str, str], ...]) -> str:
+    """Each (old, new) applied once, as a migration's anchored replacement does."""
+    for old, new in edits:
+        assert definition.count(old) == 1, old
+        definition = definition.replace(old, new)
+    return definition
+
+
+def reversed_edits(edits: tuple[tuple[str, str], ...]) -> tuple[tuple[str, str], ...]:
+    return tuple((new, old) for old, new in reversed(edits))
+
+
+# ZIF-58 FENCE (0078). Wrong impl: a downgrade that leaves the function or the 0078 core behind;
+# an upgrade that grants the function to the app role or PUBLIC, or that loses the core's posture
+# (definer, pinned search_path, owner, grants) when it replaces it; a core rebuilt from another
+# migration's text (it drops 0058's booked_as, and its downgrade is not the stored core it found).
+def test_0078_round_trips_the_hold_rule(
+    migrate_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = lock_timeout_config(monkeypatch)
+    m = migration("0078_client_hold_needed.py")
+    with migrate_engine.connect() as conn:
+        posture = tuple(conn.execute(CORE_POSTURE).one())
+        core_at_head = conn.scalar(CORE_DEFINITION)
+    assert migration("0058_booking_provenance.py").BLANK_BOOKINGS in core_at_head
+    try:
+        command.downgrade(cfg, m.down_revision)
+        with migrate_engine.connect() as conn:
+            assert tuple(conn.execute(HOLD_NEEDED).one()) == (False, False, True)
+            assert tuple(conn.execute(CORE_POSTURE).one()) == posture
+            assert conn.scalar(CORE_DEFINITION) == apply_edits(
+                core_at_head, reversed_edits(m.CORE_EDITS)
+            )
+    finally:
+        command.upgrade(cfg, "head")
+    with migrate_engine.connect() as conn:
+        assert tuple(conn.execute(HOLD_NEEDED).one()) == (True, True, False)
+        assert tuple(conn.execute(HOLD_NEEDED_ACCESS).one()) == (True, False, False)
+        assert tuple(conn.execute(CORE_POSTURE).one()) == posture
+        assert conn.scalar(CORE_DEFINITION) == core_at_head
+    assert posture == (
+        True,
+        ["search_path=pg_catalog, public, pg_temp"],
+        "ziftbook_migrate",
+        False,
+        "{ziftbook_migrate=X/ziftbook_migrate}",
+    )
+
+
+# ZIF-58 x ZIF-146 guard: 0078's anchors are each in 0064's core once, and they do not overlap
+# 0058's: the two edits give the same core in either order, and it keeps both.
+def test_0078_and_0058_edit_the_erase_core_without_overlapping() -> None:
+    core = migration("0064_erase_client.py").ERASE_CLIENT_CORE
+    m58 = migration("0058_booking_provenance.py")
+    edits_58 = ((m58.BLANK_BOOKINGS_0064, m58.BLANK_BOOKINGS),)
+    edits_78 = migration("0078_client_hold_needed.py").CORE_EDITS
+    first = apply_edits(apply_edits(core, edits_58), edits_78)
+    second = apply_edits(apply_edits(core, edits_78), edits_58)
+    assert first == second
+    assert "booked_as = NULL" in first and "client_hold_needed(v_tenant, p_client)" in first
+
+
+# ZIF-232 (0086): the request table and its four functions.
+CONTACT_EMAIL_OBJECTS = text("""
+SELECT to_regclass('contact_email_requests') IS NOT NULL
+         AND to_regclass('contact_email_confirmations') IS NOT NULL,
+       (SELECT count(*) FROM pg_proc
+        WHERE proname IN ('change_contact_email', 'resend_contact_email', 'confirm_contact_email',
+                          'mint_contact_email_token', 'cancel_contact_email')
+          AND pronamespace = 'public'::regnamespace)
+""")
+
+
+# ZIF-232 FENCE (0086). Wrong impl: a downgrade that leaves a function behind (the next upgrade's
+# CREATE FUNCTION then collides), or drops the table before the functions that name it.
+def test_0086_round_trips_contact_email_requests(
+    migrate_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = lock_timeout_config(monkeypatch)
+    try:
+        command.downgrade(cfg, migration("0086_contact_email_requests.py").down_revision)
+        with migrate_engine.connect() as conn:
+            assert tuple(conn.execute(CONTACT_EMAIL_OBJECTS).one()) == (False, 0)
+    finally:
+        command.upgrade(cfg, "head")
+    with migrate_engine.connect() as conn:
+        assert tuple(conn.execute(CONTACT_EMAIL_OBJECTS).one()) == (True, 5)
+
+
+CONTACT_EMAIL_GUARD = text("""
+SELECT (SELECT pg_get_triggerdef(t.oid) FROM pg_trigger t
+        WHERE t.tgname = 'settings_contact_email_confirmed_only'
+          AND t.tgrelid = 'settings'::regclass),
+       to_regprocedure('settings_contact_email_confirmed_only()') IS NOT NULL
+""")
+CONTACT_EMAIL_GUARD_FUNCTION = text("""
+SELECT p.prosecdef, p.proconfig, has_function_privilege('public', p.oid, 'EXECUTE')
+FROM pg_proc p WHERE p.oid = to_regprocedure('settings_contact_email_confirmed_only()')
+""")
+CONTACT_EMAIL_GUARD_TRIGGER = (
+    "CREATE TRIGGER settings_contact_email_confirmed_only BEFORE INSERT OR UPDATE"
+    " ON public.settings FOR EACH ROW WHEN ((new.key = 'contact_email'::text))"
+    " EXECUTE FUNCTION settings_contact_email_confirmed_only()"
+)
+
+
+# ZIF-232 FENCE (0087). Wrong impl: a downgrade that leaves the trigger or its function behind; an
+# upgrade whose trigger misses UPDATE or keys on OLD, or whose function runs as its owner (every
+# write would pass), searches a caller's schema first, or is PUBLIC's.
+def test_0087_round_trips_the_contact_email_guard(
+    migrate_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = lock_timeout_config(monkeypatch)
+    try:
+        command.downgrade(cfg, "0086")
+        with migrate_engine.connect() as conn:
+            assert tuple(conn.execute(CONTACT_EMAIL_GUARD).one()) == (None, False)
+    finally:
+        command.upgrade(cfg, "head")
+    with migrate_engine.connect() as conn:
+        assert tuple(conn.execute(CONTACT_EMAIL_GUARD).one()) == (CONTACT_EMAIL_GUARD_TRIGGER, True)
+        assert tuple(conn.execute(CONTACT_EMAIL_GUARD_FUNCTION).one()) == (
+            False,
+            ["search_path=pg_catalog, public, pg_temp"],
+            False,
+        )
+
+
+SAVED_CONTACT = text("""
+INSERT INTO settings (tenant_id, key, value)
+VALUES (current_setting('app.tenant_id')::uuid, 'contact_email', CAST(:v AS jsonb))
+""")
+REQUEST_OF = text("SELECT email, token_hash, expires_at FROM contact_email_requests")
+AUDIT_ROWS = text("SELECT count(*) FROM audit_events")
+
+
+# ZIF-232 FENCE (0088). Wrong impl: the move leaves the setting (the unconfirmed address still in
+# use), skips set_config (one business moved, or none), loses or keeps the case of the address,
+# aborts on a value the request table refuses (the deploy stops), or tries to write audit_events
+# as the migrate role (refused by its policy: the deploy stops). The downgrade puts nothing back.
+def test_0088_moves_every_saved_contact_email_out_of_use(
+    people: People, migrate_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = lock_timeout_config(monkeypatch)
+    with migrate_engine.begin() as conn:
+        odd = [
+            conn.scalar(text("INSERT INTO tenants (name) VALUES ('odd') RETURNING id"))
+            for _ in range(2)
+        ]
+    tenants = [people.a, people.b, *odd]
+    try:
+        command.downgrade(cfg, "0087")
+        for tenant_id, value in zip(
+            tenants,
+            ['"Shop@Example.COM"', None, '{"a": 1}', json.dumps("a" * 250 + "@x.nl")],
+            strict=True,
+        ):
+            if value is not None:
+                with migrate_tenant_context(migrate_engine, tenant_id) as conn:
+                    conn.execute(SAVED_CONTACT, {"v": value})
+        with migrate_engine.begin() as conn:
+            conn.execute(text("SET LOCAL app.audit_review = 'on'"))
+            audited = conn.scalar(AUDIT_ROWS)
+        command.upgrade(cfg, "0088")
+        moved = {}
+        for tenant_id in tenants:
+            with migrate_tenant_context(migrate_engine, tenant_id) as conn:
+                moved[tenant_id] = (
+                    conn.scalar(text("SELECT value FROM settings WHERE key = 'contact_email'")),
+                    conn.execute(REQUEST_OF).first(),
+                )
+        with migrate_engine.begin() as conn:
+            conn.execute(text("SET LOCAL app.audit_review = 'on'"))
+            assert conn.scalar(AUDIT_ROWS) == audited
+        assert moved[people.a][0] is None
+        assert tuple(moved[people.a][1] or ()) == ("shop@example.com", None, None)
+        assert all(moved[t] == (None, None) for t in tenants[1:])
+        with tenant_context(people.a) as session:
+            assert business_settings.read(session).contact_email is None  # what the mailer reads
+
+        command.downgrade(cfg, "0087")
+        with migrate_tenant_context(migrate_engine, people.a) as conn:
+            assert conn.scalar(text("SELECT count(*) FROM settings")) == 0
+    finally:
+        command.upgrade(cfg, "head")
+        for tenant_id in odd:
+            with migrate_tenant_context(migrate_engine, tenant_id) as conn:
+                conn.execute(text("DELETE FROM settings"))
+                conn.execute(text("DELETE FROM tenants WHERE id = :t"), {"t": tenant_id})
+
+
+# ZIF-232 FENCE (0094). Wrong impl: a downgrade that leaves the table behind.
+def test_0094_round_trips_contact_email_senders(
+    migrate_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    exists = text("SELECT to_regclass('contact_email_senders') IS NOT NULL")
+    cfg = lock_timeout_config(monkeypatch)
+    try:
+        command.downgrade(cfg, migration("0094_contact_email_senders.py").down_revision)
+        with migrate_engine.connect() as conn:
+            assert conn.scalar(exists) is False
+    finally:
+        command.upgrade(cfg, "head")
+    with migrate_engine.connect() as conn:
+        assert conn.scalar(exists) is True
+
+
+# ZIF-275 fence (0095). Kills: a downgrade that leaves the function behind; an upgrade whose
+# function runs as the caller, searches a caller's schema first, is PUBLIC's or not the app's.
+def test_0095_round_trips_totp_enrolment_locked(
+    migrate_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    signature = migration("0095_totp_enrolment_locked.py").SIGNATURE
+    cfg = lock_timeout_config(monkeypatch)
+    try:
+        command.downgrade(cfg, "0094")
+        with migrate_engine.connect() as conn:
+            assert conn.execute(DEFINER_STATE, {"signature": signature}).first() is None
+    finally:
+        command.upgrade(cfg, "head")
+    with migrate_engine.connect() as conn:
+        row = conn.execute(DEFINER_STATE, {"signature": signature}).one()
+    assert tuple(row)[3:] == DEFINER_ACCESS
+
+
+# ZIF-156 (0096 to 0098): the check (NOT VALID) and deploy-window trigger on merchant consents,
+# their function, and the consent sweep's index.
+CONSENT_ORIGIN_OBJECTS = text("""
+SELECT (SELECT convalidated FROM pg_constraint WHERE conname = 'ck_consents_merchant_no_origin'),
+       (SELECT count(*) FROM pg_trigger WHERE tgname = 'consents_merchant_no_origin'),
+       to_regprocedure('consents_merchant_no_origin()') IS NOT NULL,
+       (SELECT indisvalid FROM pg_index
+        WHERE indexrelid = to_regclass('ix_consents_tenant_id_created_at_withdrawals'))
+""")
+SEED_CONSENT = text("""
+INSERT INTO consents (tenant_id, client_id, purpose, granted, text_shown, policy_version, source,
+                      ip, user_agent)
+VALUES (:t, :c, 'marketing_email', true, 'text', '2026-09-01', :s, '192.0.2.40', 'Agent')
+RETURNING id
+""")
+
+
+# ZIF-156 FENCE. Kills: a downgrade that leaves the check, the trigger, its function, the sweep or
+# the index behind; a backfill (0097) that misses a merchant row written before it, or clears a
+# booking-page one; a check validated under 0096's lock (the contract migration's job); a sweep
+# that runs as its caller, searches a caller's schema first, or is the app role's or PUBLIC's.
+def test_0096_to_0098_round_trip_and_clear_the_existing_merchant_addresses(
+    people: People, superuser: Engine, migrate_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sweep = migration("0096_consent_origins.py").SIGNATURE
+    cfg = lock_timeout_config(monkeypatch)
+    try:
+        command.downgrade(cfg, "0095")
+        with migrate_engine.connect() as conn:
+            assert tuple(conn.execute(CONSENT_ORIGIN_OBJECTS).one()) == (None, 0, False, None)
+            assert conn.execute(DEFINER_STATE, {"signature": sweep}).first() is None
+        with superuser.begin() as conn:
+            client_id = conn.scalar(
+                text("INSERT INTO clients (tenant_id, name) VALUES (:t, 'C') RETURNING id"),
+                {"t": people.a},
+            )
+            merchant, online = (
+                conn.scalar(SEED_CONSENT, {"t": people.a, "c": client_id, "s": source})
+                for source in ("merchant", "booking_page")
+            )
+        command.upgrade(cfg, "0098")
+        with migrate_engine.connect() as conn:
+            assert tuple(conn.execute(CONSENT_ORIGIN_OBJECTS).one()) == (False, 1, True, True)
+    finally:
+        command.upgrade(cfg, "head")
+    with migrate_engine.connect() as conn:
+        # 0101 validated the check and dropped the trigger and its function.
+        assert tuple(conn.execute(CONSENT_ORIGIN_OBJECTS).one()) == (True, 0, False, True)
+        row = conn.execute(DEFINER_STATE, {"signature": sweep}).one()
+    assert tuple(row)[3:] == (
+        "ziftbook_migrate",
+        False,
+        False,
+        True,
+        ["search_path=pg_catalog, public, pg_temp"],
+    )
+    with superuser.connect() as conn:
+        stored = conn.execute(
+            text("SELECT id, host(ip), user_agent FROM consents WHERE id = ANY(:i)"),
+            {"i": [merchant, online]},
+        ).all()
+    assert {tuple(r)[0]: tuple(r)[1:] for r in stored} == {
+        merchant: (None, None),
+        online: ("192.0.2.40", "Agent"),
+    }
+
+
+# ZIF-290 FENCE. Kills: a 0101 that leaves the trigger or its function (a writer passing a
+# member's address would still be fixed silently), a downgrade that doesn't put the trigger back,
+# or a put-back trigger that no longer clears the address.
+def test_0101_round_trips_the_merchant_consent_contract(
+    people: People, superuser: Engine, migrate_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = lock_timeout_config(monkeypatch)
+    with superuser.begin() as conn:
+        client_id = conn.scalar(
+            text("INSERT INTO clients (tenant_id, name) VALUES (:t, 'C') RETURNING id"),
+            {"t": people.a},
+        )
+    try:
+        command.downgrade(cfg, "0100")
+        with migrate_engine.connect() as conn:
+            assert tuple(conn.execute(CONSENT_ORIGIN_OBJECTS).one()) == (True, 1, True, True)
+        with superuser.begin() as conn:
+            cleared = conn.scalar(SEED_CONSENT, {"t": people.a, "c": client_id, "s": "merchant"})
+            stored = conn.execute(
+                text("SELECT ip, user_agent FROM consents WHERE id = :i"), {"i": cleared}
+            ).one()
+        assert tuple(stored) == (None, None)
+    finally:
+        command.upgrade(cfg, "head")
+    with migrate_engine.connect() as conn:
+        assert tuple(conn.execute(CONSENT_ORIGIN_OBJECTS).one()) == (True, 0, False, True)
+    with pytest.raises(IntegrityError) as error, superuser.begin() as conn:
+        conn.execute(SEED_CONSENT, {"t": people.a, "c": client_id, "s": "merchant"})
+    assert isinstance(error.value.orig, CheckViolation)
+
+
+PAYMENT_RULE_OBJECTS = text("""
+SELECT (SELECT count(*) FROM information_schema.columns
+         WHERE (table_name, column_name) IN (('services', 'payment_rule'),
+               ('services', 'deposit_pct'), ('bookings', 'payment_rule'),
+               ('bookings', 'payment_due_minor'))),
+       (SELECT array_agg(conname::text ORDER BY conname) FROM pg_constraint
+         WHERE conname IN ('fk_booking_payments_booking_price', 'fk_booking_payments_booking_due',
+                           'uq_bookings_tenant_id_id_price', 'uq_bookings_tenant_id_id_due')
+           AND convalidated),
+       EXISTS (SELECT FROM pg_trigger WHERE tgname = 'bookings_payment_snapshot_default'),
+       (SELECT bool_and(relforcerowsecurity) FROM pg_class
+         WHERE relname IN ('bookings', 'booking_payments'))
+""")
+SNAPSHOT_PRIVILEGES = text("""
+SELECT has_column_privilege('ziftbook_app', 'bookings', 'payment_rule', 'INSERT'),
+       has_column_privilege('ziftbook_app', 'bookings', 'payment_due_minor', 'INSERT'),
+       has_column_privilege('ziftbook_app', 'bookings', 'payment_rule', 'UPDATE'),
+       has_column_privilege('ziftbook_app', 'bookings', 'payment_due_minor', 'UPDATE')
+""")
+SNAPSHOT_OF = text("SELECT payment_rule, payment_due_minor FROM bookings WHERE id = :id")
+SET_SNAPSHOT = text("""
+UPDATE bookings SET payment_rule = :rule, payment_due_minor = :due WHERE id = :id
+""")
+
+
+# ZIF-62 FENCE. Kills: a 0102 that leaves a booking that already has a payment without the
+# snapshot (the new key, or its validation, would refuse it); a key still on the price (a deposit
+# could never be recorded) or on nothing (any amount); a FORCE left lifted on either table; an
+# UPDATE grant on the snapshot; no deploy-window trigger (the running release's checkout fails);
+# a downgrade that drops a deposit's money record to fit the old key, or leaves anything behind.
+def test_0102_round_trips_the_payment_rules(
+    people: People, migrate_engine: Engine, app_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = lock_timeout_config(monkeypatch)
+    head = (4, ["fk_booking_payments_booking_due", "uq_bookings_tenant_id_id_due"], True, True)
+    try:
+        command.downgrade(cfg, "0101")
+        with migrate_engine.connect() as conn:
+            assert tuple(conn.execute(PAYMENT_RULE_OBJECTS).one()) == (
+                0,
+                ["fk_booking_payments_booking_price", "uq_bookings_tenant_id_id_price"],
+                False,
+                True,
+            )
+        paid, unpaid = _seed_booking(people, days=3), _seed_booking(people, days=5)
+        _insert_payment(migrate_engine, people, paid, GOOD_PAYMENT)
+        command.upgrade(cfg, "0102")
+        with migrate_engine.connect() as conn:
+            assert tuple(conn.execute(PAYMENT_RULE_OBJECTS).one()) == head
+            assert tuple(conn.execute(SNAPSHOT_PRIVILEGES).one()) == (True, True, False, False)
+        with migrate_tenant_context(migrate_engine, people.a) as conn:
+            assert tuple(conn.execute(SNAPSHOT_OF, {"id": paid}).one()) == ("choice", 2500)
+            assert tuple(conn.execute(SNAPSHOT_OF, {"id": unpaid}).one()) == (None, None)
+
+        # The running release's checkout: a booking placed awaiting a payment with no snapshot.
+        start = datetime.now(UTC) + timedelta(days=4)
+        window = _seed_booking(people, days=6)
+        with tenant_context(people.a) as session:
+            held = insert_booking(
+                session,
+                client_id=session.scalar(
+                    text("SELECT client_id FROM bookings WHERE id = :id"), {"id": window}
+                ),
+                worker_id=member_id(people.a, people.both),
+                service_id=session.scalar(
+                    text("SELECT service_id FROM bookings WHERE id = :id"), {"id": window}
+                ),
+                starts_at=start,
+                ends_at=start + timedelta(minutes=30),
+                status="awaiting_payment",
+                expires_at=datetime.now(UTC) + timedelta(minutes=30),
+                source="booking_page",
+            )
+            assert tuple(session.execute(SNAPSHOT_OF, {"id": held}).one()) == ("choice", 2500)
+        _insert_payment(migrate_engine, people, held, {**GOOD_PAYMENT, "intent_id": "pi_window"})
+
+        # A deposit: the payment is the snapshot's amount, never the price.
+        deposit = _seed_booking(people, days=7)
+        with migrate_tenant_context(migrate_engine, people.a) as conn:
+            conn.execute(SET_SNAPSHOT, {"rule": "deposit", "due": 750, "id": deposit})
+        with pytest.raises(IntegrityError) as raised:
+            _insert_payment(
+                migrate_engine, people, deposit, {**GOOD_PAYMENT, "intent_id": "pi_full"}
+            )
+        assert raised.value.orig.diag.constraint_name == "fk_booking_payments_booking_due"  # type: ignore[union-attr]
+        _insert_payment(
+            migrate_engine,
+            people,
+            deposit,
+            {**GOOD_PAYMENT, "kind": "pay", "intent_id": "pi_deposit", "amount_minor": 750},
+        )
+        # The downgrade refuses rather than drop the deposit's record to fit the price key.
+        # The failed downgrade must leave 0102 intact: back to head after.
+        with pytest.raises(IntegrityError):
+            command.downgrade(cfg, "0101")
+        with migrate_engine.connect() as conn:
+            assert tuple(conn.execute(PAYMENT_RULE_OBJECTS).one()) == head
+    finally:
+        command.upgrade(cfg, "head")
+
+
+# ZIF-62 FENCE. Kills: a snapshot that can be half set, more than the price, or less than the price
+# for any rule but a deposit; a deposit with no percentage, or one outside 1..99, or a percentage on
+# another rule.
+@pytest.mark.parametrize(
+    ("rule", "due", "constraint"),
+    [
+        ("choice", None, "ck_bookings_payment_due"),
+        (None, 2500, "ck_bookings_payment_due"),
+        ("deposit", 2501, "ck_bookings_payment_due"),
+        ("deposit", 0, "ck_bookings_payment_due"),
+        ("choice", 750, "ck_bookings_payment_due"),
+        ("prepaid", 750, "ck_bookings_payment_due"),
+        ("in_person", 2500, "ck_bookings_payment_rule"),
+    ],
+)
+def test_a_payment_snapshot_is_whole_and_within_the_price(
+    rule: str | None, due: int | None, constraint: str, people: People, migrate_engine: Engine
+) -> None:
+    booking_id = _seed_booking(people)
+    with pytest.raises(IntegrityError) as raised:
+        with migrate_tenant_context(migrate_engine, people.a) as conn:
+            conn.execute(SET_SNAPSHOT, {"rule": rule, "due": due, "id": booking_id})
+    assert raised.value.orig.diag.constraint_name == constraint  # type: ignore[union-attr]
+
+
+@pytest.mark.parametrize(
+    ("rule", "pct", "constraint"),
+    [
+        ("deposit", None, "ck_services_deposit_pct_with_deposit"),
+        ("choice", 30, "ck_services_deposit_pct_with_deposit"),
+        ("deposit", 100, "ck_services_deposit_pct"),
+        ("deposit", 0, "ck_services_deposit_pct"),
+        ("later", None, "ck_services_payment_rule"),
+    ],
+)
+def test_a_service_s_deposit_is_a_percentage_of_a_deposit_rule(
+    rule: str, pct: int | None, constraint: str, people: People, app_engine: Engine
+) -> None:
+    service_id = seed_service(people.a)
+    with pytest.raises(IntegrityError) as raised:
+        with tenant_context(people.a) as session:
+            session.execute(
+                text("UPDATE services SET payment_rule = :r, deposit_pct = :p WHERE id = :id"),
+                {"r": rule, "p": pct, "id": service_id},
+            )
+    assert raised.value.orig.diag.constraint_name == constraint  # type: ignore[union-attr]
+
+
+# ZIF-235 (0072): the retention sweep's indexes, built CONCURRENTLY in the repository's first
+# autocommit_block.
+RETENTION_INDEXES = text("""
+SELECT c.relname, i.indisvalid, pg_get_indexdef(i.indexrelid)
+FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+WHERE c.relname IN ('ix_audit_events_created_at', 'ix_audit_events_sign_in_failed_created_at',
+                    'ix_booking_events_tenant_id_created_at_with_origin',
+                    'ix_platform_audit_events_created_at',
+                    'ix_platform_audit_events_failed_created_at')
+ORDER BY 1
+""")
+RETENTION_INDEX_DEFS = [
+    (
+        "ix_audit_events_created_at",
+        True,
+        "CREATE INDEX ix_audit_events_created_at ON public.audit_events USING btree (created_at)",
+    ),
+    (
+        "ix_audit_events_sign_in_failed_created_at",
+        True,
+        "CREATE INDEX ix_audit_events_sign_in_failed_created_at ON public.audit_events"
+        " USING btree (created_at) WHERE (action = 'sign_in_failed'::text)",
+    ),
+    (
+        "ix_booking_events_tenant_id_created_at_with_origin",
+        True,
+        "CREATE INDEX ix_booking_events_tenant_id_created_at_with_origin ON public.booking_events"
+        " USING btree (tenant_id, created_at) WHERE ((ip IS NOT NULL) OR (user_agent IS NOT NULL))",
+    ),
+    (
+        "ix_platform_audit_events_created_at",
+        True,
+        "CREATE INDEX ix_platform_audit_events_created_at ON public.platform_audit_events"
+        " USING btree (created_at)",
+    ),
+    (
+        "ix_platform_audit_events_failed_created_at",
+        True,
+        "CREATE INDEX ix_platform_audit_events_failed_created_at ON public.platform_audit_events"
+        " USING btree (created_at) WHERE (action = ANY (ARRAY['admin_sign_in_failed'::text,"
+        " 'second_factor_failed'::text, 'totp_enrolment_failed'::text]))",
+    ),
+]
+
+
+# ZIF-235 FENCE (0072). Wrong impl: a downgrade that leaves an index behind; an upgrade that keeps
+# an invalid index a failed earlier run left (CREATE INDEX CONCURRENTLY leaves one on a timeout,
+# and IF NOT EXISTS would keep it).
+def test_0072_round_trips_the_retention_indexes_and_replaces_an_invalid_leftover(
+    migrate_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = lock_timeout_config(monkeypatch)
+    admin = create_engine(
+        make_url(ADMIN_DATABASE_URL).set(database=migrate_engine.url.database), poolclass=NullPool
+    )
+    try:
+        command.downgrade(cfg, migration("0072_retention_indexes.py").down_revision)
+        with migrate_engine.connect() as conn:
+            assert conn.execute(RETENTION_INDEXES).all() == []
+        # What a run that timed out mid-build leaves: an index of the same name, not valid.
+        with admin.begin() as conn:
+            conn.execute(text("CREATE INDEX ix_audit_events_created_at ON audit_events (id)"))
+            conn.execute(
+                text(
+                    "UPDATE pg_index SET indisvalid = false"
+                    " WHERE indexrelid = 'ix_audit_events_created_at'::regclass"
+                )
+            )
+    finally:
+        command.upgrade(cfg, "head")
+        admin.dispose()
+    with migrate_engine.connect() as conn:
+        assert [tuple(row) for row in conn.execute(RETENTION_INDEXES)] == RETENTION_INDEX_DEFS
+
+
+RETENTION_POLICY_NAMES = text("""
+SELECT policyname FROM pg_policies WHERE schemaname = 'public' AND tablename = 'audit_events'
+  AND policyname LIKE 'retention_sweep%' ORDER BY 1
+""")
+
+
+# ZIF-235 FENCE (0073). Wrong impl: a downgrade that leaves either policy behind.
+def test_0073_round_trips_the_audit_retention_policies(
+    migrate_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = lock_timeout_config(monkeypatch)
+    try:
+        command.downgrade(cfg, "0072")
+        with migrate_engine.connect() as conn:
+            assert conn.scalars(RETENTION_POLICY_NAMES).all() == []
+    finally:
+        command.upgrade(cfg, "head")
+    with migrate_engine.connect() as conn:
+        assert conn.scalars(RETENTION_POLICY_NAMES).all() == [
+            "retention_sweep",
+            "retention_sweep_read",
+        ]
+
+
+RETENTION_FUNCTIONS = text("""
+SELECT p.oid::regprocedure::text, pg_get_userbyid(p.proowner), p.prosecdef, p.proconfig,
+       has_function_privilege('ziftbook_worker', p.oid, 'EXECUTE'),
+       has_function_privilege('ziftbook_app', p.oid, 'EXECUTE'),
+       has_function_privilege('public', p.oid, 'EXECUTE')
+FROM pg_proc p WHERE p.proname IN ('sweep_audit_events', 'sweep_admin_sessions',
+                                   'sweep_account_sessions', 'sweep_booking_origins')
+ORDER BY 1
+""")
+
+
+# ZIF-235 FENCE (0074). Wrong impl: a downgrade that leaves a function behind; an upgrade whose
+# function runs as its caller, searches a caller's schema first, or is executable by the app role
+# or PUBLIC.
+def test_0074_round_trips_the_retention_functions(
+    migrate_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = lock_timeout_config(monkeypatch)
+    try:
+        command.downgrade(cfg, "0073")
+        with migrate_engine.connect() as conn:
+            assert conn.execute(RETENTION_FUNCTIONS).all() == []
+    finally:
+        command.upgrade(cfg, "head")
+    pinned = ["search_path=pg_catalog, public, pg_temp"]
+    with migrate_engine.connect() as conn:
+        assert [tuple(row) for row in conn.execute(RETENTION_FUNCTIONS)] == [
+            (name, "ziftbook_migrate", True, pinned, True, False, False)
+            for name in (
+                "sweep_account_sessions()",
+                "sweep_admin_sessions()",
+                "sweep_audit_events()",
+                "sweep_booking_origins(uuid)",
+            )
+        ]
+
+
+# ZIF-235 (build review, correctness #3) FENCE. Wrong impl: 0072 leaves the session's lock_timeout
+# at 0 after its block (the restore dropped or reordered). 0073 would then wait without bound for
+# its ACCESS EXCLUSIVE on audit_events, and every sign-in would queue behind it (ZIF-34). Run on one
+# connection, as env.py runs every migration of a deploy on one.
+def test_0072_leaves_the_lock_timeout_as_it_found_it(migrate_engine: Engine) -> None:
+    module = migration("0072_retention_indexes.py")
+    with migrate_engine.connect() as conn:
+        conn.execute(text("SET lock_timeout = '5s'"))
+        conn.commit()
+        with Operations.context(MigrationContext.configure(conn)):
+            module.upgrade()
+        assert conn.scalar(text("SHOW lock_timeout")) == "5s"
+
+
+# ZIF-73 F8 FENCE. Wrong impl: a CHECK that bites one way only (a reason without a time, or a time
+# without a reason), no length cap, or a blank reason.
+@pytest.mark.parametrize(
+    ("set_clause", "params"),
+    [
+        ("suspended_at = now()", {}),
+        ("suspension_reason = 'x'", {}),
+        ("suspended_at = now(), suspension_reason = :r", {"r": "x" * 501}),
+        ("suspended_at = now(), suspension_reason = :r", {"r": ""}),
+        ("suspended_at = now(), suspension_reason = :r", {"r": "   "}),
+    ],
+)
+def test_a_suspension_is_both_a_time_and_a_reason_of_1_to_500_characters(
+    people: People, migrate_engine: Engine, set_clause: str, params: dict[str, str]
+) -> None:
+    with pytest.raises(IntegrityError) as raised, migrate_engine.begin() as conn:
+        conn.execute(
+            text(f"UPDATE tenants SET {set_clause} WHERE id = :t"), {"t": people.a, **params}
+        )
+    assert isinstance(raised.value.orig, CheckViolation)
+    with migrate_engine.begin() as conn:
+        conn.execute(
+            text("UPDATE tenants SET suspended_at = now(), suspension_reason = :r WHERE id = :t"),
+            {"t": people.a, "r": "x" * 500},
+        )
+
+
+# ZIF-73 G2 guard: 0099's downgrade restores 0045's account_by_email exactly (the 0045 round trip
+# goes past 0045 and cannot see this), and its upgrade puts the suspended-last ordering back.
+def test_downgrading_0099_restores_0045s_account_by_email(
+    migrate_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = lock_timeout_config(monkeypatch)
+
+    def body(source: str) -> str:
+        return " ".join(source.split())
+
+    old = migration("0045_membership_removed.py")
+    expected = body(old.account_by_email(old.ACTIVE).split("$$")[1])
+
+    def installed() -> str:
+        with migrate_engine.connect() as conn:
+            return body(conn.scalar(FUNCTION_SOURCE, {"n": "account_by_email"}))
+
+    try:
+        command.downgrade(cfg, "0098")
+        assert installed() == expected
+    finally:
+        command.upgrade(cfg, "head")
+    assert installed() != expected
+    assert "suspended_at" in installed()
+
+
+ACCOUNT_BY_EMAIL_STATE = text("""
+SELECT pg_get_functiondef(p.oid), p.proowner::regrole::text, p.prosecdef, p.proconfig,
+       has_function_privilege('public', p.oid, 'EXECUTE'), p.proacl::text
+FROM pg_proc p WHERE p.oid = to_regprocedure('account_by_email(text)')
+""")
+
+
+# ZIF-78 FENCE. Wrong impl: a 0105 that rebuilds account_by_email from a copy of its body, or whose
+# downgrade gives back anything but the definition it found, or that changes its owner, grants or
+# settings; an anchor that no longer matches 0099's text (the upgrade would refuse).
+def test_0105_round_trips_account_by_email(
+    migrate_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = lock_timeout_config(monkeypatch)
+    m = migration("0105_paused_members_sign_in_elsewhere.py")
+    assert m.EDIT[0] in migration("0099_business_suspension.py").NEW_OLDEST
+    with migrate_engine.connect() as conn:
+        at_head = conn.execute(ACCOUNT_BY_EMAIL_STATE).one()
+    assert at_head[0].count(m.EDIT[1]) == 1
+    try:
+        command.downgrade(cfg, m.down_revision)
+        with migrate_engine.connect() as conn:
+            before = conn.execute(ACCOUNT_BY_EMAIL_STATE).one()
+        assert before[0] == at_head[0].replace(m.EDIT[1], m.EDIT[0])
+        assert tuple(before)[1:] == tuple(at_head)[1:]
+    finally:
+        command.upgrade(cfg, "head")
+    with migrate_engine.connect() as conn:
+        assert tuple(conn.execute(ACCOUNT_BY_EMAIL_STATE).one()) == tuple(at_head)
+    assert tuple(at_head)[1:4] == (
+        "ziftbook_migrate",
+        True,
+        ["search_path=pg_catalog, public, pg_temp"],
+    )
+
+
+FEE_CHECKS = text("""
+SELECT conname, convalidated FROM pg_constraint
+WHERE conname IN ('ck_payment_accounts_fee_only_in_mode_2', 'ck_booking_payments_fee_needs_mode_2',
+                  'ck_booking_payments_fee_only_on_pay')
+ORDER BY conname
+""")
+
+
+# ZIF-80 FENCE. Kills: a 0107 that keeps either mode-2 check (no fee under business_pays) or drops
+# the card check's no-fee rule with them; a downgrade that cannot run once a fee row exists (the
+# old checks re-added validated).
+def test_0107_round_trips_the_fee_checks(
+    people: People, migrate_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = lock_timeout_config(monkeypatch)
+    paid = _seed_booking(people, migrate_engine)
+    fee_row = {**GOOD_PAYMENT, "kind": "pay", "intent_id": "pi_fee", "application_fee_minor": 60}
+    _insert_payment(migrate_engine, people, paid, fee_row)
+    try:
+        command.downgrade(cfg, "0106")
+        with migrate_engine.connect() as conn:
+            assert [tuple(r) for r in conn.execute(FEE_CHECKS)] == [
+                ("ck_booking_payments_fee_needs_mode_2", False),
+                ("ck_payment_accounts_fee_only_in_mode_2", False),
+            ]
+    finally:
+        command.upgrade(cfg, "head")
+    with migrate_engine.connect() as conn:
+        assert [tuple(r) for r in conn.execute(FEE_CHECKS)] == [
+            ("ck_booking_payments_fee_only_on_pay", False)
+        ]
+
+
+# ZIF-292: use the original 0102 definition as the downgrade oracle, not 0112's own copy.
+def test_0112_round_trips_the_payment_snapshot_contract(
+    people: People, migrate_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = lock_timeout_config(monkeypatch)
+    m = migration("0112_booking_payment_snapshot_contract.py")
+    function = text("""
+    SELECT pg_get_functiondef(oid), proowner::regrole::text, proacl::text, proconfig, prosecdef
+    FROM pg_proc WHERE oid = to_regprocedure('bookings_payment_snapshot_default()')
+    """)
+    trigger = text("""
+    SELECT pg_get_triggerdef(oid) FROM pg_trigger
+    WHERE tgrelid = 'bookings'::regclass AND tgname = 'bookings_payment_snapshot_default'
+    """)
+    table = text("""
+    SELECT relowner::regrole::text, relacl::text, relforcerowsecurity,
+           (SELECT array_agg(attacl::text ORDER BY attnum) FROM pg_attribute
+            WHERE attrelid = 'bookings'::regclass AND attnum > 0 AND NOT attisdropped)
+    FROM pg_class WHERE oid = 'bookings'::regclass
+    """)
+    check = text("""
+    SELECT convalidated FROM pg_constraint
+    WHERE conrelid = 'bookings'::regclass AND conname = 'ck_bookings_awaiting_payment_snapshot'
+    """)
+    try:
+        command.downgrade(cfg, "0101")
+        command.upgrade(cfg, "0102")
+        with migrate_engine.connect() as conn:
+            original_function = tuple(conn.execute(function).one())
+            original_trigger = conn.scalar(trigger)
+        command.upgrade(cfg, m.down_revision)
+        with migrate_engine.connect() as conn:
+            original_table = tuple(conn.execute(table).one())
+        window = _seed_booking(people, days=10)
+        with tenant_context(people.a) as session:
+            ids = session.execute(
+                text("SELECT client_id, worker_id, service_id FROM bookings WHERE id = :id"),
+                {"id": window},
+            ).one()
+        start = datetime.now(UTC) + timedelta(days=11)
+        row = dict(
+            client_id=ids.client_id,
+            worker_id=ids.worker_id,
+            service_id=ids.service_id,
+            starts_at=start,
+            ends_at=start + timedelta(minutes=30),
+            status="awaiting_payment",
+            expires_at=datetime.now(UTC) + timedelta(minutes=30),
+        )
+        with tenant_context(people.a) as session:
+            legacy = insert_booking(session, **row)
+            assert tuple(session.execute(SNAPSHOT_OF, {"id": legacy}).one()) == ("choice", 2500)
+        # A pre-0102 awaiting row without a payment was not backfilled by 0102.
+        with migrate_tenant_context(migrate_engine, people.a) as conn:
+            conn.execute(SET_SNAPSHOT, {"rule": None, "due": None, "id": legacy})
+        command.upgrade(cfg, "head")
+        with migrate_engine.connect() as conn:
+            assert conn.execute(function).first() is None
+            assert conn.scalar(trigger) is None
+            assert conn.scalar(check) is False
+            assert tuple(conn.execute(table).one()) == original_table
+        with migrate_tenant_context(migrate_engine, people.a) as conn:
+            assert tuple(conn.execute(SNAPSHOT_OF, {"id": legacy}).one()) == (None, None)
+            # A historical hold can still expire without inventing payment terms.
+            conn.execute(
+                text("UPDATE bookings SET status = 'expired' WHERE id = :id"), {"id": legacy}
+            )
+        with pytest.raises(IntegrityError) as error, tenant_context(people.a) as session:
+            insert_booking(session, **row)
+        assert isinstance(error.value.orig, CheckViolation)
+        assert error.value.orig.diag.constraint_name == "ck_bookings_awaiting_payment_snapshot"
+        for rule, due in (("choice", 2500), ("deposit", 750), ("prepaid", 2500)):
+            with tenant_context(people.a) as session:
+                placed = insert_booking(session, **row, payment_rule=rule, payment_due_minor=due)
+                assert tuple(session.execute(SNAPSHOT_OF, {"id": placed}).one()) == (rule, due)
+                session.execute(
+                    text("UPDATE bookings SET status = 'expired' WHERE id = :id"), {"id": placed}
+                )
+        command.downgrade(cfg, m.down_revision)
+        with migrate_engine.connect() as conn:
+            assert tuple(conn.execute(function).one()) == original_function
+            assert conn.scalar(trigger) == original_trigger
+            assert tuple(conn.execute(table).one()) == original_table
+            assert conn.scalar(check) is None
+        with tenant_context(people.a) as session:
+            restored = insert_booking(session, **row)
+            assert tuple(session.execute(SNAPSHOT_OF, {"id": restored}).one()) == ("choice", 2500)
+    finally:
+        command.upgrade(cfg, "head")
+
+
+CALENDAR_SCHEMA = text("""
+SELECT c.relname, c.relowner::regrole::text, c.relacl::text,
+       c.relrowsecurity, c.relforcerowsecurity,
+       (SELECT jsonb_agg(jsonb_build_array(a.attname, format_type(a.atttypid, a.atttypmod),
+                                         a.attnotnull) ORDER BY a.attnum)
+        FROM pg_attribute a WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped),
+       (SELECT jsonb_agg(jsonb_build_array(k.conname, pg_get_constraintdef(k.oid), k.convalidated)
+                         ORDER BY k.conname) FROM pg_constraint k WHERE k.conrelid=c.oid)
+FROM pg_class c WHERE c.oid IN ('google_calendar_connections'::regclass,
+                               'google_calendar_oauth_attempts'::regclass)
+ORDER BY c.relname
+""")
+CALENDAR_BINDING = text("""
+SELECT pg_get_functiondef(oid), proowner::regrole::text, proacl::text, proconfig, prosecdef
+FROM pg_proc WHERE oid = to_regprocedure('calendar_row_binding()')
+""")
+
+
+def test_calendar_storage_round_trip_preserves_definitions_grants_and_legacy_rows(
+    people: People, migrate_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = lock_timeout_config(monkeypatch)
+    module = migration("0109_google_calendar_storage.py")
+    member = member_id(people.a, people.only_a)
+    with migrate_engine.connect() as conn:
+        schema = conn.execute(CALENDAR_SCHEMA).all()
+        function = conn.execute(CALENDAR_BINDING).one()
+        prior_function = conn.execute(ACCOUNT_BY_EMAIL_STATE).one()
+    assert tuple(function)[1:] == (
+        "ziftbook_migrate",
+        "{ziftbook_migrate=X/ziftbook_migrate}",
+        ["search_path=pg_catalog, public, pg_temp"],
+        False,
+    )
+    try:
+        command.downgrade(cfg, module.down_revision)
+        with migrate_engine.connect() as conn:
+            assert conn.scalar(text("SELECT to_regclass('google_calendar_connections')")) is None
+            assert conn.scalar(text("SELECT to_regclass('google_calendar_oauth_attempts')")) is None
+            assert conn.execute(CALENDAR_BINDING).first() is None
+            assert conn.execute(ACCOUNT_BY_EMAIL_STATE).one() == prior_function
+        with tenant_context(people.a) as conn:
+            conn.execute(
+                text("""
+              INSERT INTO time_off (tenant_id, member_id, source, external_id, starts_at, ends_at)
+              VALUES (:t, :m, 'google', 'legacy-unmapped', now(), now() + interval '1 hour')
+            """),
+                {"t": people.a, "m": member},
+            )
+    finally:
+        command.upgrade(cfg, "head")
+    try:
+        with migrate_engine.connect() as conn:
+            assert conn.execute(CALENDAR_SCHEMA).all() == schema
+            assert conn.execute(CALENDAR_BINDING).one() == function
+            assert conn.execute(ACCOUNT_BY_EMAIL_STATE).one() == prior_function
+            checks = conn.execute(
+                text("""
+              SELECT conname, convalidated FROM pg_constraint WHERE conrelid='time_off'::regclass
+                AND conname IN ('ck_time_off_calendar_connection', 'ck_time_off_google_shape',
+                                'fk_time_off_calendar_connection') ORDER BY conname
+            """)
+            ).all()
+            assert len(checks) == 3 and all(not row.convalidated for row in checks)
+        with tenant_context(people.a) as conn:
+            assert conn.scalar(text("SELECT external_id FROM time_off")) == "legacy-unmapped"
+    finally:
+        with tenant_context(people.a) as conn:
+            conn.execute(text("DELETE FROM time_off WHERE external_id='legacy-unmapped'"))
+
+
+def test_calendar_downgrade_refuses_to_destroy_credentials(
+    people: People, migrate_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.test_calendar_db import insert_connection
+
+    cfg = lock_timeout_config(monkeypatch)
+    module = migration("0109_google_calendar_storage.py")
+    member = member_id(people.a, people.only_a)
+    with tenant_context(people.a) as conn:
+        connection = insert_connection(conn, people.a, member, people.only_a)
+    try:
+        with pytest.raises(DBAPIError, match="calendar storage must be empty"):
+            command.downgrade(cfg, module.down_revision)
+        with tenant_context(people.a) as conn:
+            assert conn.scalar(text("SELECT id FROM google_calendar_connections")) == connection
+    finally:
+        with tenant_context(people.a) as conn:
+            conn.execute(text("DELETE FROM google_calendar_connections"))
+        command.upgrade(cfg, "head")

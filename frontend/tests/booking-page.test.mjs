@@ -10,6 +10,8 @@ import { describe, test } from "node:test";
 import {
   afterPickTaken,
   answerState,
+  bookingQuery,
+  repriced,
   bookingBody,
   cancellationState,
   checkoutUrl,
@@ -38,6 +40,8 @@ import {
   slugLooksValid,
   STRIPE_LOCALE,
   storedNext,
+  bookingOffer,
+  payOffer,
   termsLines,
   weekFor,
   withName,
@@ -587,6 +591,61 @@ describe("F2 the payment step (ZIF-158)", () => {
   });
 });
 
+describe("how clients pay, per service (ZIF-62)", () => {
+  const price = { amount_minor: 3500, currency: "EUR" };
+
+  test("fence: a deposit or a prepaid service offers Pay now alone, for its own amount; choice keeps both", () => {
+    // ZIF-62 fence. Kills: a card check offered on a deposit or prepaid service (the server refuses the
+    // kind), Pay now charging the full price for a deposit, and a rest shown for a prepaid service.
+    assert.deepEqual(payOffer({ price, payment_rule: "deposit", payment_due: { amount_minor: 1050, currency: "EUR" } }), {
+      single: true, due: { amount_minor: 1050, currency: "EUR" }, rest: { amount_minor: 2450, currency: "EUR" },
+    });
+    assert.deepEqual(payOffer({ price, payment_rule: "prepaid", payment_due: price }), { single: true, due: price, rest: null });
+    assert.deepEqual(payOffer({ price, payment_rule: "choice", payment_due: price }), { single: false, due: price, rest: null });
+    // No step (or an older page without the fields): the price, both options as before.
+    assert.deepEqual(payOffer({ price, payment_rule: null, payment_due: null }), { single: false, due: price, rest: null });
+    assert.deepEqual(payOffer({ price }), { single: false, due: price, rest: null });
+  });
+
+  test("fence: a deposit raised to the whole price (Stripe's minimum) shows no rest", () => {
+    // ZIF-62 fence. Kills: "€0.00 at the appointment".
+    assert.equal(payOffer({ price: { amount_minor: 60, currency: "EUR" }, payment_rule: "deposit", payment_due: { amount_minor: 60, currency: "EUR" } }).rest, null);
+  });
+
+  test("fence: Pay now's Element is for the deposit, a check for the whole price", () => {
+    // ZIF-62 fence. Kills: the Element built for the price while the intent is for the deposit (Stripe refuses the confirm).
+    const { due } = payOffer({ price, payment_rule: "deposit", payment_due: { amount_minor: 1050, currency: "EUR" } });
+    assert.equal(elementsOptions("pay", "authorisation", due).amount, 1050);
+  });
+
+  test("fence: a booking that exists shows its own rule and amount, not the service's current ones", () => {
+    // ZIF-62 fence. Kills: a returning client (refresh, Back from the bank) shown the service's new rule
+    // and amount after the owner changed it, while the server charges what was fixed on the booking.
+    const service = { price, payment_rule: "deposit", payment_due: { amount_minor: 1050, currency: "EUR" } };
+    const booking = { price, payment_rule: "choice", payment_due: price };
+    assert.deepEqual(bookingOffer(booking, service), { single: false, due: price, rest: null });
+    assert.deepEqual(bookingOffer({ price, payment_rule: "deposit", payment_due: { amount_minor: 700, currency: "EUR" } }, { price, payment_rule: "prepaid", payment_due: price }), {
+      single: true, due: { amount_minor: 700, currency: "EUR" }, rest: { amount_minor: 2800, currency: "EUR" },
+    });
+    // No booking yet: the service's offer; neither: none.
+    assert.deepEqual(bookingOffer(null, service), payOffer(service));
+    assert.equal(bookingOffer(null, undefined), null);
+  });
+
+  test("wiring: the step gets the offer, the Element gets the deposit, the button and the end texts name the charge", () => {
+    const step = readFileSync(new URL("../app/[locale]/[slug]/payment-step.tsx", import.meta.url), "utf8");
+    assert.match(step, /elementsOptions\(choice, payment\.check_with, choice === "pay" \? offer\.due : price\)/);
+    assert.match(step, /if \(offer\.single\)/);
+    const page = readFileSync(new URL("../app/[locale]/[slug]/booking-page.tsx", import.meta.url), "utf8");
+    assert.match(page, /const choice: PaymentChoice = toPay\?\.single \? "pay" : picked;/);
+    assert.match(page, /const toPay = bookingOffer\(sync, liveService\);/);
+    assert.match(page, /offer=\{payOffer\(sync\)\}/);
+    assert.match(page, /offer: payOffer\(s\),/);
+    assert.doesNotMatch(page, /shortcut:/);
+    assert.match(page, /sendLabel\(stepOn \? shown : null, auto\), \{ price: charged \}/);
+  });
+});
+
 describe("Turnstile widget", () => {
   test("fence: the booking widget is rendered for the booking action, the one the API checks (ZB-20)", () => {
     // Wrong implementation killed: dropping or renaming the action, so every passing token is refused.
@@ -595,5 +654,44 @@ describe("Turnstile widget", () => {
     assert.notEqual(start, -1);
     const options = source.slice(start, source.indexOf("callback:", start));
     assert.match(options, /\baction: "booking",/);
+  });
+});
+
+// ZIF-102: the owner may change the currency until the first booking, so the price a client was
+// shown can change currency under the page.
+describe("F-currency the currency the page showed", () => {
+  test("fence: the booking carries the currency of the price the page showed, in the query", () => {
+    // Wrong implementation killed: sending the business's currency from anywhere but the price
+    // the button shows, or none at all (the API then cannot refuse the stale page).
+    assert.deepEqual(bookingQuery({ amount_minor: 3500, currency: "USD" }), { shown_currency: "USD" });
+  });
+
+  test("fence: a 409 currency_changed reloads the prices, never the generic failure", () => {
+    // Wrong implementation killed: falling through to "unknown" (the client is left with the old price).
+    assert.equal(answerState({ status: 409, code: "currency_changed" }).kind, "pricesChanged");
+    assert.equal(answerState({ status: 409, code: "something_else" }).kind, "unknown");
+  });
+
+  test("fence: a held service takes the reloaded price when its currency changed", () => {
+    // Wrong implementation killed: keeping the held price, so the button shows (and sends) the old
+    // currency again and every press is refused.
+    const held = { id: "s", price: { amount_minor: 3500, currency: "EUR" } };
+    const live = { id: "s", price: { amount_minor: 3500, currency: "USD" } };
+    assert.deepEqual(repriced(held, live), { id: "s", price: { amount_minor: 3500, currency: "USD" } });
+  });
+
+  test("guard: the held service is kept as it is otherwise", () => {
+    const held = { id: "s", price: { amount_minor: 3500, currency: "EUR" } };
+    assert.equal(repriced(held, { id: "s", price: { amount_minor: 4000, currency: "EUR" } }), held);
+    assert.equal(repriced(held, undefined), held);
+  });
+});
+
+describe("F-currency wiring", () => {
+  test("fence: the booking POST carries the currency of the held service's price", () => {
+    // Wrong implementation killed: the query left out of the call, which the API reads as a page from
+    // the previous release and books (the race reopens with every unit fence still green).
+    const src = readFileSync(new URL("../app/[locale]/[slug]/booking-page.tsx", import.meta.url), "utf8");
+    assert.match(src, /bookingsCreate\(\{ path: \{ tenant_id: page\.id, service_id: f\.service\.id \}, query: bookingQuery\(f\.service\.price\), body:/);
   });
 });

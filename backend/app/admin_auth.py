@@ -141,8 +141,7 @@ admin_half_router = APIRouter(
 admin_router = APIRouter(
     prefix="/api/admin", tags=["admin"], dependencies=[Depends(admin_signed_in)]
 )
-# Every admin write goes here: the second factor passed within 15 minutes. business()'s write
-# variant is built with the first write route.
+# Every admin write goes here: the second factor passed within 15 minutes.
 admin_write_router = APIRouter(
     prefix="/api/admin", tags=["admin"], dependencies=[Depends(admin_recently_verified)]
 )
@@ -260,7 +259,7 @@ def sign_out(current: HalfAdmin, request: Request, response: Response) -> None:
     clear_admin_cookie(response)
 
 
-def _id_hash(request: Request) -> bytes:
+def session_hash(request: Request) -> bytes:
     return auth.hash_token(request.cookies[ADMIN_COOKIE])  # the guard has resolved it
 
 
@@ -301,34 +300,72 @@ def pass_second_factor(body: CodeIn, current: HalfAdmin, request: Request) -> Ad
     if not current.enrolled:
         raise ApiError(409, "enrolment_required")
     typed = totp.normalise(body.code)
-    id_hash = _id_hash(request)
+    id_hash = session_hash(request)
     error: ApiError | None = None
     if TOTP_CODE.fullmatch(typed):
         _limited(request, "admin_2fa", 20)
         _key_needed()
+        # Counted first, committed in a transaction of its own that never sees the code (ZIF-261),
+        # as limits.hit counts a limit: a check cut off before its commit leaves the attempt
+        # counted. The secret is opened first: a key that can't open it counts nothing.
         with SessionLocal.begin() as session:
             s = _secret(session, id_hash, current.user_id)
             if s is None:  # the session died or the factor was wiped since the guard
                 raise ApiError(401, "unauthenticated")
-            step = totp.matching_step(s, typed, datetime.now(UTC))
-            outcome, failures = session.execute(
-                text("SELECT outcome, failures FROM pass_second_factor(:id, :p, :step)"),
-                {"id": id_hash, "p": totp.proof(s), "step": step},
+            charged, failures, charge = session.execute(
+                text("SELECT outcome, failures, charge FROM charge_second_factor(:id)"),
+                {"id": id_hash},
             ).one()
-            # Recorded in this transaction: a failure's count and its audit row commit together.
+            if charged == "locked":
+                admin.record(
+                    session,
+                    request,
+                    "second_factor_failed",
+                    actor_user_id=current.user_id,
+                    details={"method": "totp", "failures": failures, "locked": True},
+                )
+            elif charged == "charged":
+                # Commits with the charge: a check cut off later cannot erase that a code was tried.
+                admin.record(
+                    session,
+                    request,
+                    "second_factor_attempted",
+                    actor_user_id=current.user_id,
+                    details={"method": "totp", "failures": failures},
+                )
+        if charged == "locked":
+            raise ApiError(403, "second_factor_locked")
+        if charged == "none":  # the session died or the factor was wiped since the guard
+            raise ApiError(401, "unauthenticated")
+        step = totp.matching_step(s, typed, datetime.now(UTC))
+        with SessionLocal.begin() as session:
+            # reported: the failures since the last pass when it passed, the count now when not.
+            outcome, reported = session.execute(
+                text("SELECT outcome, failures FROM check_second_factor(:id, :charge, :p, :step)"),
+                {"id": id_hash, "charge": charge, "p": totp.proof(s), "step": step},
+            ).one()
             if outcome == "passed":
                 admin.record(
                     session,
                     request,
                     "second_factor_passed",
                     actor_user_id=current.user_id,
-                    details={"method": "totp", "failed_since_last": failures},
+                    details={"method": "totp", "failed_since_last": reported},
                 )
-                if failures:
+                if reported:
                     logger.warning(
-                        "second factor passed after failures", extra={"failures": failures}
+                        "second factor passed after failures", extra={"failures": reported}
                     )
             elif outcome == "failed":
+                # failures: this attempt's own count, from its charge, for the audit and the line.
+                # The count now differs when other attempts are in flight: their charges raise it,
+                # their passes lower it.
+                # The charge already counted it, and its attempt event is committed. Logged before
+                # the commit: a check cut off after it answered still leaves this line.
+                logger.warning(
+                    "second factor failed",
+                    extra={"user_id": str(current.user_id), "failures": failures},
+                )
                 admin.record(
                     session,
                     request,
@@ -337,7 +374,9 @@ def pass_second_factor(body: CodeIn, current: HalfAdmin, request: Request) -> Ad
                     details={"method": "totp", "failures": failures},
                 )
                 error = ApiError(401, "invalid_code")
-                if failures >= 10:
+                # Locked only when this attempt made it 10 and no pass has given one back since:
+                # past 10 no charge succeeds, so both at 10 means this code locked it.
+                if failures >= 10 and reported >= 10:
                     admin.record(
                         session,
                         request,
@@ -347,16 +386,7 @@ def pass_second_factor(body: CodeIn, current: HalfAdmin, request: Request) -> Ad
                     )
                     logger.error("second factor locked")
                     error = ApiError(403, "second_factor_locked")
-            elif outcome == "locked":
-                admin.record(
-                    session,
-                    request,
-                    "second_factor_failed",
-                    actor_user_id=current.user_id,
-                    details={"method": "totp", "failures": failures, "locked": True},
-                )
-                error = ApiError(403, "second_factor_locked")
-            else:  # none: the session died or the factor was wiped since the guard
+            else:  # none: the session died, the factor was wiped or the charge voided since
                 error = ApiError(401, "unauthenticated")
             passed_as = None if error else session.execute(RESOLVE, {"id_hash": id_hash}).first()
     else:
@@ -399,33 +429,47 @@ def pass_second_factor(body: CodeIn, current: HalfAdmin, request: Request) -> Ad
 
 @admin_half_router.post(
     "/totp/enrolment",
-    responses={status: {"model": Error} for status in (401, 409, 415, 422, 429, 503)},
+    responses={status: {"model": Error} for status in (401, 403, 409, 415, 422, 429, 503)},
 )
 def begin_enrolment(body: TicketIn, current: HalfAdmin, request: Request) -> EnrolmentOut:
     """Start TOTP enrolment with the ticket `python -m app.admin enrol` printed. Until it is
-    confirmed, starting again with the same ticket replaces the secret."""
+    confirmed, starting again with the same ticket replaces the secret. Once 10 wrong confirm
+    codes stopped it, that ticket starts nothing (403 second_factor_locked, as confirm answers):
+    only a new ticket does."""
     _limited(request, "admin_enrol", 10)
     _key_needed()
     s = totp.new_secret()
+    id_hash = session_hash(request)
+    ticket = totp.proof(totp.normalise(body.ticket))
+    locked = False
     with SessionLocal.begin() as session:
         outcome = session.scalar(
             text("SELECT begin_totp_enrolment(:id, :ticket, :ct, :p)"),
             {
-                "id": _id_hash(request),
-                "ticket": totp.proof(totp.normalise(body.ticket)),
+                "id": id_hash,
+                "ticket": ticket,
                 "ct": totp.encrypt(s, current.user_id),
                 "p": totp.proof(s),
             },
         )
         if outcome == "invalid_ticket":
+            # begin refuses a stopped enrolment's ticket as a wrong one (0084); 0095's
+            # totp_enrolment_locked tells them apart (tests pin the two to the same 10).
+            locked = bool(
+                session.scalar(
+                    text("SELECT totp_enrolment_locked(:id, :ticket)"),
+                    {"id": id_hash, "ticket": ticket},
+                )
+            )
             admin.record(
                 session,
                 request,
                 "totp_enrolment_failed",
                 actor_user_id=current.user_id,
+                details={"locked": True} if locked else None,
             )
     if outcome == "invalid_ticket":
-        raise ApiError(401, "invalid_ticket")
+        raise ApiError(*((403, "second_factor_locked") if locked else (401, "invalid_ticket")))
     if outcome == "already_enrolled":
         raise ApiError(409, "already_enrolled")
     uri = totp.otpauth_uri(s, current.email)
@@ -443,24 +487,54 @@ def confirm_enrolment(body: CodeIn, current: HalfAdmin, request: Request) -> Rec
     other sessions, and answers the 10 recovery codes, once."""
     _limited(request, "admin_2fa", 20)
     _key_needed()
-    id_hash = _id_hash(request)
+    id_hash = session_hash(request)
     codes = [totp.new_code() for _ in range(10)]
+    # Counted first, in a transaction of its own, as pass_second_factor's code (ZIF-261).
     with SessionLocal.begin() as session:
         s = _secret(session, id_hash, current.user_id)
         if s is None:
             raise ApiError(409, "no_pending_enrolment")
-        outcome, failures = session.execute(
-            text("SELECT outcome, failures FROM confirm_totp_enrolment(:id, :p, :step, :codes)"),
+        charged, failures, charge = session.execute(
+            text("SELECT outcome, failures, charge FROM charge_totp_enrolment(:id)"),
+            {"id": id_hash},
+        ).one()
+        if charged == "charged":
+            # Commits with the charge, as at sign-in.
+            admin.record(
+                session,
+                request,
+                "totp_enrolment_attempted",
+                actor_user_id=current.user_id,
+                details={"failures": failures},
+            )
+    if charged == "locked":
+        raise ApiError(403, "second_factor_locked")
+    if charged == "none":  # nothing begun, or the ticket expired
+        raise ApiError(409, "no_pending_enrolment")
+    step = totp.matching_step(s, totp.normalise(body.code), datetime.now(UTC))
+    with SessionLocal.begin() as session:
+        # failures stays the charge's: this attempt's own count, as at sign-in.
+        outcome, _ = session.execute(
+            text(
+                "SELECT outcome, failures "
+                "FROM check_totp_enrolment(:id, :charge, :p, :step, :codes)"
+            ),
             {
                 "id": id_hash,
+                "charge": charge,
                 "p": totp.proof(s),
-                "step": totp.matching_step(s, totp.normalise(body.code), datetime.now(UTC)),
+                "step": step,
                 "codes": [totp.proof(totp.normalise(c)) for c in codes],
             },
         ).one()
         if outcome == "enrolled":
             admin.record(session, request, "totp_enrolled", actor_user_id=current.user_id)
         elif outcome == "failed":
+            # Before the commit, as pass_second_factor's failure line.
+            logger.warning(
+                "totp enrolment failed",
+                extra={"user_id": str(current.user_id), "failures": failures},
+            )
             admin.record(
                 session,
                 request,
@@ -472,21 +546,27 @@ def confirm_enrolment(body: CodeIn, current: HalfAdmin, request: Request) -> Rec
         raise ApiError(
             *((403, "second_factor_locked") if failures >= 10 else (401, "invalid_code"))
         )
-    if outcome == "locked":
-        raise ApiError(403, "second_factor_locked")
-    if outcome == "none":  # nothing begun, or the ticket expired
+    if outcome == "none":  # the ticket expired, or the charge was voided, since the charge
         raise ApiError(409, "no_pending_enrolment")
     return RecoveryCodesOut(recovery_codes=codes)
 
 
 @contextmanager
 def business(
-    current: AdminSession, request: Request, tenant_id: UUID, *, target: str
+    current: AdminSession,
+    request: Request,
+    tenant_id: UUID,
+    *,
+    target: str,
+    action: admin.Action = "business_read",
+    reason: str | None = None,
+    details: dict[str, object] | None = None,
 ) -> Iterator[Session]:
-    """One business's data, for an admin read: a tenant_context, with the read recorded first.
+    """One business's data, for an admin read or write: a tenant_context, with it recorded first.
 
-    The record is in the same transaction and before the yield: if it fails the read never runs,
-    and a read that fails leaves no record. One business per transaction. 404 for an unknown one.
+    The record is in the same transaction and before the yield: if it fails the body never runs,
+    and a body that fails (an ApiError included) leaves no record and no change. One business per
+    transaction. 404 for an unknown one. A write passes its action and reason.
     """
     with tenant_context(tenant_id) as session:
         # No row-level security on tenants: this is a plain existence check.
@@ -495,10 +575,12 @@ def business(
         admin.record(
             session,
             request,
-            "business_read",
+            action,
             actor_user_id=current.user_id,
             tenant_id=tenant_id,
             target=target,
+            reason=reason,
+            details=details,
         )
         request.state.tenant_id = tenant_id
         yield session

@@ -1,5 +1,6 @@
 import secrets
 import threading
+import time
 import unicodedata
 import uuid
 from collections.abc import Iterator
@@ -10,7 +11,7 @@ from fastapi.testclient import TestClient
 from httpx2 import Response
 from sqlalchemy import Engine, text
 
-from app import auth, passwords, turnstile
+from app import auth, limits, passwords, turnstile
 from app.db import SessionLocal, tenant_context
 from app.errors import ApiError
 from app.main import create_app
@@ -26,6 +27,8 @@ from tests.conftest import (
     member_id,
     migrate_tenant_context,
     new_client,
+    signed_in,
+    suspend,
     wait_until_blocked,
 )
 
@@ -83,6 +86,7 @@ def test_signing_in_starts_a_session_in_the_business(
         "currency": "EUR",
         "display_name": None,
         "name": "Test Person",
+        "locale": None,  # only_a chose none (ZIF-102)
         "slug": slug,
     }
     client.cookies.set(auth.COOKIE, cookie_named(response, auth.COOKIE).value)
@@ -170,6 +174,91 @@ def test_a_member_of_several_businesses_lands_in_the_oldest_membership(
         assert sign_in(client, email_of(stranger)).json()["tenant_id"] == str(people.b)
     finally:
         drop_memberships(migrate_engine, people, stranger)
+
+
+def sessions_of(migrate_engine: Engine, tenant_id: uuid.UUID, user_id: uuid.UUID) -> int:
+    with migrate_tenant_context(migrate_engine, tenant_id) as conn:
+        found: int = conn.scalar(
+            text("SELECT count(*) FROM sessions WHERE user_id = :u"), {"u": user_id}
+        )
+    return found
+
+
+# ZIF-73 F1 FENCE. Wrong impl: the suspension checked in auth.signed_in instead of RESOLVE, so a
+# route that depends on auth.resolve directly (services, payments) still answers. G0 guard: the
+# session is dormant, not deleted, so lifting the suspension revives the same cookie.
+def test_a_suspended_business_s_session_is_dead_until_it_is_lifted(
+    people: People, app: FastAPI
+) -> None:
+    owner = signed_in(app, people.a, people.both)
+    assert owner.get("/api/session").status_code == 200  # positive control
+    assert owner.get("/api/payments/account").status_code == 200
+
+    elsewhere = signed_in(app, people.b, people.both)  # control: another business is untouched
+    suspend(people.a)
+
+    assert owner.get("/api/session").status_code == 401
+    assert owner.get("/api/payments/account").status_code == 401
+    assert elsewhere.get("/api/session").status_code == 200
+    assert elsewhere.get("/api/payments/account").status_code == 200
+
+    suspend(people.a, on=False)  # G0
+
+    assert owner.get("/api/session").status_code == 200
+    assert owner.get("/api/payments/account").status_code == 200
+
+
+# ZIF-73 F2 FENCE. Wrong impl: account_by_email ordering unchanged, so the oldest membership (the
+# suspended business) is picked and the person is refused though another business is live.
+def test_a_person_with_a_live_business_signs_into_it_past_an_older_suspended_one(
+    people: People, stranger: uuid.UUID, client: TestClient, migrate_engine: Engine
+) -> None:
+    for tenant_id, role in ((people.a, "worker"), (people.b, "worker")):  # a first: the older
+        insert_membership(migrate_engine, tenant_id, stranger, role)
+    suspend(people.a)
+    try:
+        response = sign_in(client, email_of(stranger))
+
+        assert response.status_code == 200
+        assert response.json()["tenant_id"] == str(people.b)
+    finally:
+        drop_memberships(migrate_engine, people, stranger)
+
+
+# ZIF-73 F3 FENCE. Wrong impl: no check at sign-in, so the session row is created and only
+# RESOLVE refuses it later.
+def test_a_person_whose_only_business_is_suspended_is_refused_and_gets_no_session(
+    people: People,
+    app: FastAPI,
+    stranger: uuid.UUID,
+    client: TestClient,
+    migrate_engine: Engine,
+) -> None:
+    insert_membership(migrate_engine, people.a, stranger, "worker")
+    assert sign_in(client, email_of(stranger)).status_code == 200  # positive control
+    with migrate_tenant_context(migrate_engine, people.a) as conn:
+        conn.execute(text("DELETE FROM sessions WHERE user_id = :u"), {"u": stranger})
+    suspend(people.a)
+    try:
+        refused = sign_in(new_client(app), email_of(stranger))
+
+        assert (refused.status_code, refused.json()) == (403, {"code": "business_suspended"})
+        assert auth.COOKIE not in refused.cookies
+        assert sessions_of(migrate_engine, people.a, stranger) == 0
+    finally:
+        drop_memberships(migrate_engine, people, stranger)
+
+
+# ZIF-73 F3b FENCE. Wrong impl: the suspension checked before the password, which tells anyone who
+# knows an address that its business is suspended.
+def test_a_wrong_password_for_a_suspended_business_is_an_ordinary_401(
+    people: People, client: TestClient
+) -> None:
+    suspend(people.a)
+
+    response = sign_in(client, email_of(people.only_a), "not-the-password-1")
+
+    assert (response.status_code, response.json()) == (401, {"code": "invalid_credentials"})
 
 
 def insert_membership(
@@ -510,9 +599,12 @@ def test_a_rush_of_sign_ins_is_turned_away_without_stalling_the_api(
     turned_away = threading.Event()
 
     # One client for everything, so every request shares the same event loop and thread pool,
-    # as they do in one server process.
+    # as they do in one server process. Behind a trusted proxy, each from its own address: one
+    # address's rush is turned away earlier, by the limiter's per-address cap (ZIF-264).
+    proxy = fresh_address()
+    monkeypatch.setenv("ZIF_TRUSTED_PROXIES", proxy)
     try:
-        with new_client(app) as shared:
+        with new_client(create_app(), proxy) as shared:
             SessionLocal.configure(bind=app_engine)  # the lifespan bound its own engine
 
             def attempt() -> None:
@@ -520,6 +612,7 @@ def test_a_rush_of_sign_ins_is_turned_away_without_stalling_the_api(
                 response = shared.post(
                     "/api/session",
                     json={"email": f"{uuid.uuid4()}@example.com", "password": PASSWORD},
+                    headers={"x-forwarded-for": fresh_address()},
                 )
                 with lock:
                     statuses.append(response.status_code)
@@ -543,6 +636,46 @@ def test_a_rush_of_sign_ins_is_turned_away_without_stalling_the_api(
     assert reader.status_code == 200 and held == [True] * 4
     assert (statuses.count(503), statuses.count(401)) == (44, 4)
     assert waits == [False] * 48 and slots._value == 4  # nobody waited, and every slot came back
+
+
+def test_a_flood_from_one_address_holds_two_connections_and_leaves_others_alone(
+    people: People, app: FastAPI, app_engine: Engine
+) -> None:
+    flooder = fresh_address()
+    gate = limits.ip_key("sign_in", flooder, v6_prefix=limits.AUTH_V6_PREFIX)
+    limits.hit({gate: 50}, auth.SIGN_IN_WINDOW)  # the row, so the holder below can lock it
+    answers: list[Response] = []
+
+    def attempt() -> None:
+        answers.append(sign_in(new_client(app, flooder), fresh_email(), "wrong-password!"))
+
+    with app_engine.begin() as holder:
+        holder.execute(text("SELECT FROM rate_limits WHERE key = :k FOR UPDATE"), {"k": gate})
+        threads = [threading.Thread(target=attempt) for _ in range(6)]
+        for thread in threads:
+            thread.start()
+        wait_until_blocked(app_engine, 2)
+        for _ in range(100):  # the other four are answered without waiting for the lock
+            if len(answers) == 4:
+                break
+            time.sleep(0.05)
+        with app_engine.connect() as conn:
+            blocked = conn.scalar(
+                text(
+                    "SELECT count(DISTINCT l.pid) FROM pg_locks l "
+                    "JOIN pg_stat_activity a ON a.pid = l.pid "
+                    "WHERE NOT l.granted AND a.datname = current_database()"
+                )
+            )
+        assert blocked == 2
+        assert [(a.status_code, a.json()) for a in answers] == [(429, {"code": "rate_limited"})] * 4
+        # Another address signs in while the flood still holds its two.
+        assert sign_in(new_client(app, fresh_address()), email_of(people.only_a)).status_code == 200
+    for thread in threads:
+        thread.join(timeout=10)
+
+    assert [a.status_code for a in answers[4:]] == [401, 401]
+    assert limits._in_flight == {}
 
 
 def test_the_decoy_hash_costs_what_a_real_one_does() -> None:

@@ -4,7 +4,7 @@ marketing consent given to it, per purpose (ZIF-99)."""
 import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, get_args
 from uuid import UUID
 
 import phonenumbers
@@ -77,6 +77,15 @@ CONSENT_TEXTS[f"{POLICY_VERSION}/pt"] = {
 def policy_version_for(locale: str) -> str:
     """The per-locale consent version a booking page offers."""
     return f"{POLICY_VERSION}/{locale}"
+
+
+def require_offered(policy_version: str, purposes: Iterable[Purpose]) -> None:
+    """422 unless a page offers this version today, in one of our locales (ZB-27), with wording
+    for every one of these purposes. The legacy version still reads back from stored rows, but
+    nobody is shown it any more. A check before any write: record_consents stays the boundary."""
+    if policy_version not in {policy_version_for(loc) for loc in get_args(Locale)}:
+        raise ApiError(422, "unknown_policy_version")
+    texts_for(policy_version, purposes)
 
 
 def texts_for(policy_version: str, purposes: Iterable[Purpose]) -> dict[Purpose, str]:
@@ -241,6 +250,11 @@ def record_consents(
     between. Do not "lift it into the route" and do not add a second call in the route either: one
     call, in here.
 
+    A merchant row never stores ip or user_agent: they would be the member's (ZIF-156). Dropped
+    here, for every caller, so a merchant caller that passes them stores nothing rather than
+    meeting ck_consents_merchant_no_origin (a 500), now that 0101 dropped 0096's deploy-window
+    trigger. The console route passes None as well (tests/test_clients_api.py).
+
     The column list here is exactly the migration's GRANT INSERT list. Writes no audit event: the
     booking page's requester is the data subject, and auth.record stamps the requester's address
     and browser into a table with no foreign keys that outlives erased people. The console route
@@ -249,6 +263,8 @@ def record_consents(
     """
     texts = texts_for(policy_version, purposes)
     ordered = sorted(purposes)
+    if source == "merchant":
+        ip = user_agent = None
     db.execute(
         RECORD_CONSENTS,
         {
@@ -391,7 +407,8 @@ def list_clients(
     before: UUID | None = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
 ) -> list[ClientOut]:
-    """This business's clients, newest first, optionally searched by name, email or phone."""
+    """This business's clients, newest first, optionally searched by name, email or phone. An
+    erased client is never listed."""
     stripped = q.strip() if q else None
     # Phones are stored as +31612345678 (ZIF-152): "12 34 56" matches without its spaces, and
     # "06 1234 5678" as the number it is. Older free-text phones still match as typed.
@@ -399,7 +416,8 @@ def list_clients(
     rows = current.db.execute(
         text(f"""
         SELECT {fields(members.is_owner(current))} FROM clients
-        WHERE (CAST(:before AS uuid) IS NULL OR id < :before)
+        WHERE erased_at IS NULL  -- an erased client leaves the console (ZIF-58)
+          AND (CAST(:before AS uuid) IS NULL OR id < :before)
           AND (CAST(:q AS text) IS NULL
                OR name ILIKE :q OR email ILIKE :q OR phone ILIKE :q
                OR phone ILIKE :compact OR phone = :number)
@@ -488,8 +506,13 @@ def update_client(
     owner = members.is_owner(current)
     if "internal_note" in change.model_fields_set and not owner:
         raise ApiError(403, "owner_only")  # even unchanged or null: it is not theirs to send
+    # An erased client is final (0063): 404. A PATCH that waited on an erasure's row lock re-reads
+    # the row after it and finds it erased.
     row = current.db.execute(
-        text(f"SELECT {fields(owner)} FROM clients WHERE id = :id FOR NO KEY UPDATE"),
+        text(f"""
+        SELECT {fields(owner)} FROM clients WHERE id = :id AND erased_at IS NULL
+        FOR NO KEY UPDATE
+        """),
         {"id": client_id},
     ).first()
     if row is None:
@@ -544,21 +567,30 @@ def add_consents(
     response: Response,
 ) -> ClientOut:
     """Record what a member says a client granted or withdrew, on the client's behalf."""
+    # FOR SHARE, not a plain read (ZIF-58): the consent's foreign key takes only KEY SHARE on the
+    # client, which an erasure's NO KEY UPDATE does not block, so a consent written while the
+    # client is being erased would land on the tombstone. This waits for the erasure, re-reads the
+    # row and answers 404.
     row = current.db.execute(
-        text(f"SELECT {fields(members.is_owner(current))} FROM clients WHERE id = :id"),
+        text(f"""
+        SELECT {fields(members.is_owner(current))} FROM clients
+        WHERE id = :id AND erased_at IS NULL
+        FOR SHARE
+        """),
         {"id": client_id},
     ).first()
     if row is None:
         raise ApiError(404, "not_found")
-    ip, user_agent = auth.origin(request)
+    # No address or browser (ZIF-156): they are the member's, not the client's. The event below
+    # keeps the member's, as for any change made in the console.
     record_consents(
         current.db,
         client_id=client_id,
         policy_version=body.policy_version,
         purposes=body.purposes,
         source="merchant",
-        ip=ip,
-        user_agent=user_agent,
+        ip=None,
+        user_agent=None,
     )
     auth.record(
         current.db,

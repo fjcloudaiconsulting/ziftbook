@@ -1,5 +1,288 @@
 # Changelog
 
+## [0.47.0](https://github.com/fjcloudaiconsulting/ziftbook/compare/v0.46.1...v0.47.0) (2026-11-26)
+
+
+### Features
+
+* **backend:** calendar disconnect and member-removal transitions (ZIF-65) ([#480](https://github.com/fjcloudaiconsulting/ziftbook/issues/480)) ([ef66ab2](https://github.com/fjcloudaiconsulting/ziftbook/commit/ef66ab29218e36c50b8a3c552f65460c38f3a9c7))
+
+## [0.46.1](https://github.com/fjcloudaiconsulting/ziftbook/compare/v0.46.0...v0.46.1) (2026-11-26)
+
+
+### Bug Fixes
+
+* **web:** Payments tab copy and link on a plan without online payments (ZIF-300) ([#478](https://github.com/fjcloudaiconsulting/ziftbook/issues/478)) ([d24e1df](https://github.com/fjcloudaiconsulting/ziftbook/commit/d24e1df1b9d93ed73dbdc3a6e0e5ea5526287ab6))
+
+## [0.46.0](https://github.com/fjcloudaiconsulting/ziftbook/compare/v0.45.0...v0.46.0) (2026-11-26)
+
+
+### Features
+
+* **backend:** Google Calendar gateway (ZIF-65) ([#477](https://github.com/fjcloudaiconsulting/ziftbook/issues/477)) ([197ff28](https://github.com/fjcloudaiconsulting/ziftbook/commit/197ff28e1a0bda4e2492220b2ff0466f7b5947a2))
+
+## [0.45.0](https://github.com/fjcloudaiconsulting/ziftbook/compare/v0.44.0...v0.45.0) (2026-11-24)
+
+
+### Features
+
+* **backend:** calendar connection storage and token encryption (ZIF-65) ([#475](https://github.com/fjcloudaiconsulting/ziftbook/issues/475)) ([5d05f71](https://github.com/fjcloudaiconsulting/ziftbook/commit/5d05f71bbf4c875e12d0da2cdc365a5ddbf3485c))
+
+
+### Bug Fixes
+
+* **ci:** run both suites for files the other tree's tests read (ZIF-302) ([#473](https://github.com/fjcloudaiconsulting/ziftbook/issues/473)) ([737372a](https://github.com/fjcloudaiconsulting/ziftbook/commit/737372a3a558ede44b7550b5f082bf6f0c4917f9))
+
+## [0.44.0](https://github.com/fjcloudaiconsulting/ziftbook/compare/v0.43.4...v0.44.0) (2026-11-23)
+
+
+### Features
+
+* **admin:** create businesses with separate owner onboarding (ZIF-297) ([#469](https://github.com/fjcloudaiconsulting/ziftbook/issues/469)) ([2bd4790](https://github.com/fjcloudaiconsulting/ziftbook/commit/2bd47905b4011dffc2ea3a82680240ae41ed175d))
+* admins edit plans, the trial, overrides, offers and free plans in the admin console (ZIF-78) ([#458](https://github.com/fjcloudaiconsulting/ziftbook/issues/458)) ([e4c5442](https://github.com/fjcloudaiconsulting/ziftbook/commit/e4c544286a1f16cfd0e3a16a902c9882ea940f41))
+* **backend:** a downgrade gives 30 days, then only the plan's places sign in (ZIF-78) ([#457](https://github.com/fjcloudaiconsulting/ziftbook/issues/457)) ([add3c7e](https://github.com/fjcloudaiconsulting/ziftbook/commit/add3c7eed3bfb06c0b4850f8caaa6370e2d86775))
+* **backend:** places, payments, deposits, reminders and worker permissions follow the plan (ZIF-78) ([#460](https://github.com/fjcloudaiconsulting/ziftbook/issues/460)) ([7618b7d](https://github.com/fjcloudaiconsulting/ziftbook/commit/7618b7d6fe0c65ee1b00877269487e2f92142c69))
+* **backend:** plans, overrides and trials behind one entitlements check with a 402 naming the feature (ZIF-78) ([#456](https://github.com/fjcloudaiconsulting/ziftbook/issues/456)) ([ace5378](https://github.com/fjcloudaiconsulting/ziftbook/commit/ace5378522a7074caf3681c0c0f40f13e19509ad))
+* owners subscribe through Stripe Checkout, manage billing in the portal, and Stripe keeps their plan in step (ZIF-79) ([#459](https://github.com/fjcloudaiconsulting/ziftbook/issues/459)) ([7ed4e60](https://github.com/fjcloudaiconsulting/ziftbook/commit/7ed4e609c1a732da4f2b221423497d1112e0e5e1))
+* the platform fee follows the plan and the booking's source, and every fee is shown (ZIF-80) ([#461](https://github.com/fjcloudaiconsulting/ziftbook/issues/461)) ([a4fc042](https://github.com/fjcloudaiconsulting/ziftbook/commit/a4fc042ad69eb35b1454b7bad7e73eb12d671840))
+* **web:** add day, week and month calendar views (ZIF-294) ([#470](https://github.com/fjcloudaiconsulting/ziftbook/issues/470)) ([adef849](https://github.com/fjcloudaiconsulting/ziftbook/commit/adef84994d39d1efdad8c9cb47b509c057cd2f7c))
+* **web:** owners see their plan, trial and fees, and subscribe or manage billing (ZIF-79) ([#462](https://github.com/fjcloudaiconsulting/ziftbook/issues/462)) ([4da65fa](https://github.com/fjcloudaiconsulting/ziftbook/commit/4da65fa3a2e440f16a1eeb6262e2ae5e9eca83b5))
+
+
+### Bug Fixes
+
+* **backend:** show deposit balance in booking emails (ZIF-293) ([#466](https://github.com/fjcloudaiconsulting/ziftbook/issues/466)) ([6b33821](https://github.com/fjcloudaiconsulting/ziftbook/commit/6b33821ac9ca4e1deb4805c7b5e4be1a7bd324b0))
+* **deps:** update npm non-major ([#465](https://github.com/fjcloudaiconsulting/ziftbook/issues/465)) ([ae7cb03](https://github.com/fjcloudaiconsulting/ziftbook/commit/ae7cb03a6d78dbc14412bb63d59118913576aff5))
+* **web:** explain plan-gated console controls (ZIF-298) ([#467](https://github.com/fjcloudaiconsulting/ziftbook/issues/467)) ([7539fe9](https://github.com/fjcloudaiconsulting/ziftbook/commit/7539fe9cdd78b4fd0d9e4d51b363e330132a1a87))
+
+## [0.43.4](https://github.com/fjcloudaiconsulting/ziftbook/compare/v0.43.3...v0.43.4) (2026-11-19)
+
+
+### Bug Fixes
+
+* **deps:** update dependency fastapi to v0.162.7 ([#451](https://github.com/fjcloudaiconsulting/ziftbook/issues/451)) ([dfae3e9](https://github.com/fjcloudaiconsulting/ziftbook/commit/dfae3e92480eabfc2b82d5f007b7d2229df39e64))
+* **deps:** update dependency stripe to v17 ([#454](https://github.com/fjcloudaiconsulting/ziftbook/issues/454)) ([89080ee](https://github.com/fjcloudaiconsulting/ziftbook/commit/89080ee1e60031d0c027165d1154fe2abb731e9c))
+* **deps:** update python non-major ([#452](https://github.com/fjcloudaiconsulting/ziftbook/issues/452)) ([62f04ba](https://github.com/fjcloudaiconsulting/ziftbook/commit/62f04ba4433b931f812b769abb62144c87aed7c5))
+
+## [0.43.3](https://github.com/fjcloudaiconsulting/ziftbook/compare/v0.43.2...v0.43.3) (2026-11-18)
+
+
+### Bug Fixes
+
+* **deps:** update npm non-major ([#444](https://github.com/fjcloudaiconsulting/ziftbook/issues/444)) ([e163fa1](https://github.com/fjcloudaiconsulting/ziftbook/commit/e163fa101b90c203414e4cc863e888a0a63d0dbf))
+
+## [0.43.2](https://github.com/fjcloudaiconsulting/ziftbook/compare/v0.43.1...v0.43.2) (2026-11-18)
+
+
+### Bug Fixes
+
+* **deps:** update python non-major ([#445](https://github.com/fjcloudaiconsulting/ziftbook/issues/445)) ([2af5ce4](https://github.com/fjcloudaiconsulting/ziftbook/commit/2af5ce4f47884bff143ad774de9c45942e5e61e3))
+
+## [0.43.1](https://github.com/fjcloudaiconsulting/ziftbook/compare/v0.43.0...v0.43.1) (2026-11-17)
+
+
+### Bug Fixes
+
+* **deps:** update dependency fastapi to v0.162.4 ([#439](https://github.com/fjcloudaiconsulting/ziftbook/issues/439)) ([7868ca9](https://github.com/fjcloudaiconsulting/ziftbook/commit/7868ca9d4ac9ce413bd10e9a3a80916d0df9c957))
+* **deps:** update opentelemetry ([#441](https://github.com/fjcloudaiconsulting/ziftbook/issues/441)) ([e028ef6](https://github.com/fjcloudaiconsulting/ziftbook/commit/e028ef643644b90bb79b8a8ee04f2de15165084b))
+
+## [0.43.0](https://github.com/fjcloudaiconsulting/ziftbook/compare/v0.42.1...v0.43.0) (2026-11-15)
+
+
+### Features
+
+* **backend:** each service says how clients pay: in person, their choice, a deposit or prepaid (ZIF-62) ([#436](https://github.com/fjcloudaiconsulting/ziftbook/issues/436)) ([a528ce9](https://github.com/fjcloudaiconsulting/ziftbook/commit/a528ce971f356019f6c97fe41462a44185ada0d8))
+* **frontend:** owners choose how clients pay per service, and checkout takes a deposit or the full price up front (ZIF-62) ([#437](https://github.com/fjcloudaiconsulting/ziftbook/issues/437)) ([3106637](https://github.com/fjcloudaiconsulting/ziftbook/commit/3106637b288b9f3112ef9fad896be2d9bdd0ba19))
+
+
+### Bug Fixes
+
+* **backend:** a merchant consent that carries a member's address now fails instead of being cleared (ZIF-290) ([#434](https://github.com/fjcloudaiconsulting/ziftbook/issues/434)) ([5bde75d](https://github.com/fjcloudaiconsulting/ziftbook/commit/5bde75d0d878744bf50a4c8b35526e5f752f0c11))
+
+## [0.42.1](https://github.com/fjcloudaiconsulting/ziftbook/compare/v0.42.0...v0.42.1) (2026-11-15)
+
+
+### Bug Fixes
+
+* **deps:** update npm non-major ([#427](https://github.com/fjcloudaiconsulting/ziftbook/issues/427)) ([d09626d](https://github.com/fjcloudaiconsulting/ziftbook/commit/d09626dbe2103e521bbfd352f373f6e628c13f75))
+* **deps:** update python non-major ([#426](https://github.com/fjcloudaiconsulting/ziftbook/issues/426)) ([0279574](https://github.com/fjcloudaiconsulting/ziftbook/commit/0279574377f2ea4b9c81771e4f886bd9701ecb6c))
+
+## [0.42.0](https://github.com/fjcloudaiconsulting/ziftbook/compare/v0.41.0...v0.42.0) (2026-11-11)
+
+
+### Features
+
+* **frontend:** admins suspend and reactivate a business from its page, and suspended members are told why at sign-in (ZIF-73) ([#432](https://github.com/fjcloudaiconsulting/ziftbook/issues/432)) ([897e151](https://github.com/fjcloudaiconsulting/ziftbook/commit/897e151d18a02437252b93350633d7599edf2278))
+
+## [0.41.0](https://github.com/fjcloudaiconsulting/ziftbook/compare/v0.40.0...v0.41.0) (2026-11-11)
+
+
+### Features
+
+* **backend:** a suspended business is offline and its members can't sign in (ZIF-73) ([#428](https://github.com/fjcloudaiconsulting/ziftbook/issues/428)) ([de385c4](https://github.com/fjcloudaiconsulting/ziftbook/commit/de385c4edd29057ddf41f35b2bdcfdef608a3b58))
+* **backend:** admins suspend and reactivate a business with a reason, and its owners are told (ZIF-73) ([#430](https://github.com/fjcloudaiconsulting/ziftbook/issues/430)) ([35788e2](https://github.com/fjcloudaiconsulting/ziftbook/commit/35788e296b712a34c1cd8528317f358da2b8c83e))
+
+
+### Bug Fixes
+
+* **backend:** the suspension email names the existing support address (ZIF-73) ([#431](https://github.com/fjcloudaiconsulting/ziftbook/issues/431)) ([6373ba8](https://github.com/fjcloudaiconsulting/ziftbook/commit/6373ba87d9ae9334639c4f9220901b3c390922c2))
+
+## [0.40.0](https://github.com/fjcloudaiconsulting/ziftbook/compare/v0.39.0...v0.40.0) (2026-11-08)
+
+
+### Features
+
+* admins find and inspect businesses, read-only (ZIF-73) ([#422](https://github.com/fjcloudaiconsulting/ziftbook/issues/422)) ([fbef570](https://github.com/fjcloudaiconsulting/ziftbook/commit/fbef57006b6a7edea09a8a295cfcb6d5cda29b67))
+* **web:** the Today page shows the gap after each booking, as the calendar does (ZIF-288) ([#419](https://github.com/fjcloudaiconsulting/ziftbook/issues/419)) ([12b7632](https://github.com/fjcloudaiconsulting/ziftbook/commit/12b76326b3b7dc457457a3bc427ac5ef15bcfb62))
+
+
+### Bug Fixes
+
+* **backend:** a merchant-entered consent stores no staff address, and a consent's address is cleared a year after the answer changes (ZIF-156) ([#421](https://github.com/fjcloudaiconsulting/ziftbook/issues/421)) ([36cfe84](https://github.com/fjcloudaiconsulting/ziftbook/commit/36cfe849b9068db35f5706531937d2cfe2d9705d))
+* **web:** every tab bar fades at its edges, and the selected Settings tab scrolls into view however it was chosen (ZIF-289) ([#420](https://github.com/fjcloudaiconsulting/ziftbook/issues/420)) ([998b8bc](https://github.com/fjcloudaiconsulting/ziftbook/commit/998b8bc919685a9be91ff73c1efdf1963bf8bd05))
+
+## [0.39.0](https://github.com/fjcloudaiconsulting/ziftbook/compare/v0.38.0...v0.39.0) (2026-11-08)
+
+
+### Features
+
+* **web:** Settings groups its sections into tabs (ZIF-161) ([#414](https://github.com/fjcloudaiconsulting/ziftbook/issues/414)) ([36c3bb6](https://github.com/fjcloudaiconsulting/ziftbook/commit/36c3bb6f1e5750ddb492dd224c1223fe1faa93d5))
+* **web:** the calendar colours bookings by status and draws each service's interval after it (ZIF-174) ([#415](https://github.com/fjcloudaiconsulting/ziftbook/issues/415)) ([d437733](https://github.com/fjcloudaiconsulting/ziftbook/commit/d4377339256bb04690f66b8e0349b2e02221e5e2))
+
+
+### Bug Fixes
+
+* an admin whose second-factor setup is locked is told so, instead of a new QR code (ZIF-275) ([#412](https://github.com/fjcloudaiconsulting/ziftbook/issues/412)) ([8fe7670](https://github.com/fjcloudaiconsulting/ziftbook/commit/8fe76706055fe694ac65c5c0dbd6d9e9c3f803f3))
+* **backend:** a deploy's migration retries once when autovacuum deadlocks it (ZIF-287) ([#417](https://github.com/fjcloudaiconsulting/ziftbook/issues/417)) ([cb09756](https://github.com/fjcloudaiconsulting/ziftbook/commit/cb097561e7e1f3aa42edf25fa8a099ff0bdf21aa))
+* **backend:** photos from phones that save HDR JPEGs (MPO) are accepted, decoding only the main image (ZIF-246) ([#409](https://github.com/fjcloudaiconsulting/ziftbook/issues/409)) ([8e990f2](https://github.com/fjcloudaiconsulting/ziftbook/commit/8e990f246e0588f3b802441a117593e82c68bd8e))
+* **backend:** the health probe answers within 5 s when the database hangs (ZIF-160) ([#410](https://github.com/fjcloudaiconsulting/ziftbook/issues/410)) ([55aea54](https://github.com/fjcloudaiconsulting/ziftbook/commit/55aea542717533818edaaced4eaced370a7a49e4))
+* consent evidence stores the wording, in the language, the confirming person saw (ZIF-108, ZIF-159) ([#416](https://github.com/fjcloudaiconsulting/ziftbook/issues/416)) ([3a32379](https://github.com/fjcloudaiconsulting/ziftbook/commit/3a32379bae4e1dd810eda92aec75e56f6476007d))
+
+## [0.38.0](https://github.com/fjcloudaiconsulting/ziftbook/compare/v0.37.0...v0.38.0) (2026-11-07)
+
+
+### Features
+
+* **backend:** decode service photos in a sandboxed child process (ZIF-230) ([#375](https://github.com/fjcloudaiconsulting/ziftbook/issues/375)) ([407607b](https://github.com/fjcloudaiconsulting/ziftbook/commit/407607b3dbdf08377fefd3313927fed0c3ef1513))
+* **backend:** emails carry an HTML part, with warmer copy and a booking card (ZIF-175) ([#406](https://github.com/fjcloudaiconsulting/ziftbook/issues/406)) ([0c66ba0](https://github.com/fjcloudaiconsulting/ziftbook/commit/0c66ba09c2a5ebaecb77b8e751d38463a7145f3a))
+
+## [0.37.0](https://github.com/fjcloudaiconsulting/ziftbook/compare/v0.36.0...v0.37.0) (2026-11-07)
+
+
+### Features
+
+* a person's own language, the business currency in Settings, and the booking currency check (ZIF-102) ([#365](https://github.com/fjcloudaiconsulting/ziftbook/issues/365)) ([8d1d71d](https://github.com/fjcloudaiconsulting/ziftbook/commit/8d1d71d5e23b3874562f913c2a81da10f720068b))
+* **web:** the console shows an erased client as "Erased client" (ZIF-58) ([#378](https://github.com/fjcloudaiconsulting/ziftbook/issues/378)) ([be804d3](https://github.com/fjcloudaiconsulting/ziftbook/commit/be804d35229e6a30e61d2d0ccbbc73a6f0bcc673))
+
+## [0.36.0](https://github.com/fjcloudaiconsulting/ziftbook/compare/v0.35.0...v0.36.0) (2026-11-07)
+
+
+### Features
+
+* **backend:** a client creates a ziftbook account with no business (ZIF-146) ([#359](https://github.com/fjcloudaiconsulting/ziftbook/issues/359)) ([1f2a294](https://github.com/fjcloudaiconsulting/ziftbook/commit/1f2a294ae723bf47d390fed08e0f3fe87c2177af))
+* **web:** on a phone, the calendar shows the time grid or the list (ZIF-283) ([#400](https://github.com/fjcloudaiconsulting/ziftbook/issues/400)) ([90154e1](https://github.com/fjcloudaiconsulting/ziftbook/commit/90154e1c06df2b150c5c725eaab4b0f467d89381))
+
+
+### Bug Fixes
+
+* **deps:** update npm non-major ([#373](https://github.com/fjcloudaiconsulting/ziftbook/issues/373)) ([a841039](https://github.com/fjcloudaiconsulting/ziftbook/commit/a841039a891b7ad7a46c18e5d97b8823df262568))
+* **deps:** update python non-major ([#376](https://github.com/fjcloudaiconsulting/ziftbook/issues/376)) ([a813900](https://github.com/fjcloudaiconsulting/ziftbook/commit/a81390015507ebc9d42033ff984517484907ef50))
+
+## [0.35.0](https://github.com/fjcloudaiconsulting/ziftbook/compare/v0.34.0...v0.35.0) (2026-11-07)
+
+
+### Features
+
+* owners are sent a confirmation link when they set or resend a contact email (ZIF-232) ([#393](https://github.com/fjcloudaiconsulting/ziftbook/issues/393)) ([286a2f0](https://github.com/fjcloudaiconsulting/ziftbook/commit/286a2f0c3d951821264ab1dedf97e908f80a5e84))
+
+## [0.34.0](https://github.com/fjcloudaiconsulting/ziftbook/compare/v0.33.0...v0.34.0) (2026-11-07)
+
+
+### Features
+
+* the worker purges old sign-in failures, rate limits, sessions and stored addresses (ZIF-235) ([#369](https://github.com/fjcloudaiconsulting/ziftbook/issues/369)) ([6733176](https://github.com/fjcloudaiconsulting/ziftbook/commit/6733176b84371b09848d9dcc6c459dfaa22ec735))
+* **web:** the privacy notice states how long each kind of data is kept (ZIF-263) ([#380](https://github.com/fjcloudaiconsulting/ziftbook/issues/380)) ([d591aa1](https://github.com/fjcloudaiconsulting/ziftbook/commit/d591aa16e7ff68fa76ea476f4337fbc09c759148))
+
+## [0.33.0](https://github.com/fjcloudaiconsulting/ziftbook/compare/v0.32.0...v0.33.0) (2026-11-07)
+
+
+### Features
+
+* **backend:** a booking made while signed in links the client record and records who placed it (ZIF-146) ([#356](https://github.com/fjcloudaiconsulting/ziftbook/issues/356)) ([ec5a306](https://github.com/fjcloudaiconsulting/ziftbook/commit/ec5a3061531c3a0642242ba8568ec47007a7a854))
+* **backend:** a person sets their own language (ZIF-102) ([#350](https://github.com/fjcloudaiconsulting/ziftbook/issues/350)) ([1478268](https://github.com/fjcloudaiconsulting/ziftbook/commit/14782684ef8187894d7f5962b04ed959344d92e3))
+* **backend:** a person signs in to their ziftbook account, with or without a business (ZIF-146) ([#355](https://github.com/fjcloudaiconsulting/ziftbook/issues/355)) ([8cf7c2c](https://github.com/fjcloudaiconsulting/ziftbook/commit/8cf7c2c5a8003ecf18e3382fb295081e951a4f1d))
+* **backend:** a signed-in person sees every booking their account placed (ZIF-146) ([#357](https://github.com/fjcloudaiconsulting/ziftbook/issues/357)) ([1dfb85d](https://github.com/fjcloudaiconsulting/ziftbook/commit/1dfb85d69848ce52db28f1d5a55493cf7feb0f7b))
+* **backend:** an erased client still hears about cancellations and refunds (ZIF-58) ([#384](https://github.com/fjcloudaiconsulting/ziftbook/issues/384)) ([db6df3b](https://github.com/fjcloudaiconsulting/ziftbook/commit/db6df3b8e30af7f48a8417e88e08cd4c99ffbaba))
+* **backend:** email prices use the currency's minor units and plain symbol (ZIF-102) ([#352](https://github.com/fjcloudaiconsulting/ziftbook/issues/352)) ([f7034c0](https://github.com/fjcloudaiconsulting/ziftbook/commit/f7034c0a700ad6ebbe2f4e5715439518db544e1c))
+* **backend:** erasures are recorded outside the database, and a restore re-applies them (ZIF-58) ([#388](https://github.com/fjcloudaiconsulting/ziftbook/issues/388)) ([b1f4458](https://github.com/fjcloudaiconsulting/ziftbook/commit/b1f445820fa8c16b1c3aae5fab800ecd2da82605))
+* **backend:** the console handles an erased client (ZIF-58) ([#371](https://github.com/fjcloudaiconsulting/ziftbook/issues/371)) ([57b7963](https://github.com/fjcloudaiconsulting/ziftbook/commit/57b796378f8dcc857b5e7513a8e040090655d873))
+* **backend:** the owner changes the business's currency until its first booking (ZIF-102) ([#354](https://github.com/fjcloudaiconsulting/ziftbook/issues/354)) ([5eff0ee](https://github.com/fjcloudaiconsulting/ziftbook/commit/5eff0eeb15d877706890c2885f6048badfeef528))
+* **backend:** the worker can send account sign-up links (ZIF-146) ([#358](https://github.com/fjcloudaiconsulting/ziftbook/issues/358)) ([490b198](https://github.com/fjcloudaiconsulting/ziftbook/commit/490b198323bd5814d49e1f6cf9e2ae5153c6695a))
+* **db:** an erased client is a final tombstone (ZIF-58) ([#370](https://github.com/fjcloudaiconsulting/ziftbook/issues/370)) ([420f2f6](https://github.com/fjcloudaiconsulting/ziftbook/commit/420f2f6dce8ea6af96f2426a29e7e51d98163417))
+* **db:** the erase core blanks a client of this business only (ZIF-58) ([#372](https://github.com/fjcloudaiconsulting/ziftbook/issues/372)) ([214b31d](https://github.com/fjcloudaiconsulting/ziftbook/commit/214b31d8046c19581cf1124f57a5d29ec3feb851))
+* the worker mails and the API confirms a contact email link (ZIF-232) ([#391](https://github.com/fjcloudaiconsulting/ziftbook/issues/391)) ([29f8092](https://github.com/fjcloudaiconsulting/ziftbook/commit/29f809234f3b9ec8f6d208e99b80a56cecc0bb35))
+* **web:** a page confirms a contact email from its link (ZIF-232) ([#392](https://github.com/fjcloudaiconsulting/ziftbook/issues/392)) ([2af9aa7](https://github.com/fjcloudaiconsulting/ziftbook/commit/2af9aa7b6d4c42d1d8cf7487ccea446512f94fa7))
+* **web:** prices use the currency's minor units and plain symbol (ZIF-102) ([#353](https://github.com/fjcloudaiconsulting/ziftbook/issues/353)) ([8682daf](https://github.com/fjcloudaiconsulting/ziftbook/commit/8682daf5f4fd51cf05c7537a75bdbbe3dda92c9e))
+
+
+### Bug Fixes
+
+* a contact email is used only once its inbox confirmed it (ZIF-232) ([#389](https://github.com/fjcloudaiconsulting/ziftbook/issues/389)) ([ebd6ce4](https://github.com/fjcloudaiconsulting/ziftbook/commit/ebd6ce4305e2dea5d2b1f23d4d16b9cda03f3545))
+* **backend:** an invite is written in the invitee's own language when they have one (ZIF-102) ([#351](https://github.com/fjcloudaiconsulting/ziftbook/issues/351)) ([45884cb](https://github.com/fjcloudaiconsulting/ziftbook/commit/45884cbd7e7574439999bf75b84288662c32bf7f))
+* **backend:** bound concurrent limiter calls per address (ZIF-264) ([#381](https://github.com/fjcloudaiconsulting/ziftbook/issues/381)) ([c235175](https://github.com/fjcloudaiconsulting/ziftbook/commit/c2351755758c018832d67452e7f40a79b5617858))
+* contact emails saved before confirmation existed wait for it (ZIF-232) ([#390](https://github.com/fjcloudaiconsulting/ziftbook/issues/390)) ([c09177e](https://github.com/fjcloudaiconsulting/ziftbook/commit/c09177eb7a9a84ceacacb6914544776703c37c41))
+* **db:** admin second-factor failures leak over time instead of resetting on a pass (ZIF-234) ([#366](https://github.com/fjcloudaiconsulting/ziftbook/issues/366)) ([b2df12c](https://github.com/fjcloudaiconsulting/ziftbook/commit/b2df12cad5316067efcb73afcc440d9f47a9630b))
+* **db:** an admin's TOTP attempt counts in its own transaction before its code is checked (ZIF-261) ([#385](https://github.com/fjcloudaiconsulting/ziftbook/issues/385)) ([db1418e](https://github.com/fjcloudaiconsulting/ziftbook/commit/db1418e43fbddf3e5a5459d0a8df3f17ca7af766))
+* **db:** beginning an admin's TOTP enrolment again keeps its wrong-code count (ZIF-262) ([#386](https://github.com/fjcloudaiconsulting/ziftbook/issues/386)) ([878c651](https://github.com/fjcloudaiconsulting/ziftbook/commit/878c651b1e15d9b824199c294aa6e2fdb3519a33))
+
+## [0.32.0](https://github.com/fjcloudaiconsulting/ziftbook/compare/v0.31.1...v0.32.0) (2026-11-01)
+
+
+### Features
+
+* the API accepts CSP violation reports and pages send them there (ZIF-236) ([#368](https://github.com/fjcloudaiconsulting/ziftbook/issues/368)) ([ffe63eb](https://github.com/fjcloudaiconsulting/ziftbook/commit/ffe63ebf0e15dfe5428e7c77bf6d6540e8ab2aef))
+
+
+### Bug Fixes
+
+* **db:** contract steps of the database privilege hardening (ZB-08, ZB-10, ZB-15) ([#336](https://github.com/fjcloudaiconsulting/ziftbook/issues/336)) ([b249823](https://github.com/fjcloudaiconsulting/ziftbook/commit/b249823e04fdb325935dde6821aa54978e5a5a29))
+
+## [0.31.1](https://github.com/fjcloudaiconsulting/ziftbook/compare/v0.31.0...v0.31.1) (2026-11-01)
+
+
+### Bug Fixes
+
+* **deps:** update dependency fastapi to v0.162.0 ([#328](https://github.com/fjcloudaiconsulting/ziftbook/issues/328)) ([ca47fc4](https://github.com/fjcloudaiconsulting/ziftbook/commit/ca47fc4cc98007ef3c2f17fcfc5e53c6fc4539c9))
+* **deps:** update npm non-major ([#345](https://github.com/fjcloudaiconsulting/ziftbook/issues/345)) ([a1592e6](https://github.com/fjcloudaiconsulting/ziftbook/commit/a1592e64456059fc9e46dc8acfb2e0b441b3897d))
+* **deps:** update python non-major ([#361](https://github.com/fjcloudaiconsulting/ziftbook/issues/361)) ([9a7b566](https://github.com/fjcloudaiconsulting/ziftbook/commit/9a7b5661caeb887f4153fa99f63d465136f6d623))
+
+## [0.31.0](https://github.com/fjcloudaiconsulting/ziftbook/compare/v0.30.0...v0.31.0) (2026-10-24)
+
+
+### Features
+
+* **backend:** removing a member ends the membership and keeps their bookings (ZIF-112) ([#322](https://github.com/fjcloudaiconsulting/ziftbook/issues/322)) ([b90ef0f](https://github.com/fjcloudaiconsulting/ziftbook/commit/b90ef0f16acee22b423b0a5c0dca030533c4bfca))
+* **backend:** token-free client emails reply to the business's contact email (ZIF-99) ([#324](https://github.com/fjcloudaiconsulting/ziftbook/issues/324)) ([1c6d45e](https://github.com/fjcloudaiconsulting/ziftbook/commit/1c6d45eb38597ea63ebf4f375d10fe08746f9ff8))
+
+
+### Bug Fixes
+
+* authentication and abuse-limit hardening (ZB-20, ZB-04, ZB-01, ZB-17, ZB-18, ZB-19, ZB-05, ZB-25) ([#333](https://github.com/fjcloudaiconsulting/ziftbook/issues/333)) ([c376409](https://github.com/fjcloudaiconsulting/ziftbook/commit/c37640960be93e96c23e25dd84d1910c98885a9f))
+* **backend:** reject non-ASCII contact emails before writing the header (Python 3.15) ([#326](https://github.com/fjcloudaiconsulting/ziftbook/issues/326)) ([c673517](https://github.com/fjcloudaiconsulting/ziftbook/commit/c6735174c44e54c391e457a65fdb1d37cabd2d7b))
+* **backend:** the API and the worker log which database role they run as (ZB-08) ([#342](https://github.com/fjcloudaiconsulting/ziftbook/issues/342)) ([d80bda5](https://github.com/fjcloudaiconsulting/ziftbook/commit/d80bda503dd8f56abe5c05904e6c1be440411fb3))
+* **backend:** wrong admin passwords on the business sign-in count toward the admin limit (ZB-18) ([#343](https://github.com/fjcloudaiconsulting/ziftbook/issues/343)) ([5cf3031](https://github.com/fjcloudaiconsulting/ziftbook/commit/5cf3031064b4f47442ee8e3a2551d6958e5a2c21))
+* booking and client-data hardening (ZB-02, ZB-03, ZB-13, ZB-27, ZB-14, ZB-16) ([#331](https://github.com/fjcloudaiconsulting/ziftbook/issues/331)) ([7b883ec](https://github.com/fjcloudaiconsulting/ziftbook/commit/7b883ecf26b199ae44297522d82450513ae89b72))
+* **db:** bootstrap.sql stops when the temporary-table revoke did not take (ZB-31) ([#341](https://github.com/fjcloudaiconsulting/ziftbook/issues/341)) ([a2e1dd9](https://github.com/fjcloudaiconsulting/ziftbook/commit/a2e1dd9bd72ae71c481e982b3829f8bd38cc201c))
+* declining a paid booking request is the owner's (ZB-02) ([#344](https://github.com/fjcloudaiconsulting/ziftbook/issues/344)) ([34a6cec](https://github.com/fjcloudaiconsulting/ziftbook/commit/34a6ceca184ac89842478a5dd85ea4462cbce679))
+* **deps:** patch Pillow, Next.js, certifi and mako, and add a Renovate release-age cooldown (ZB-33, ZB-34, ZB-35, ZB-36, ZB-06) ([#329](https://github.com/fjcloudaiconsulting/ziftbook/issues/329)) ([e9297b0](https://github.com/fjcloudaiconsulting/ziftbook/commit/e9297b0c371d53892c34cfd92de195e4e1d7538c))
+* **deps:** update dependency fastapi to v0.161.1 ([#270](https://github.com/fjcloudaiconsulting/ziftbook/issues/270)) ([6695e24](https://github.com/fjcloudaiconsulting/ziftbook/commit/6695e24bd25bc068949c56a77bf8363e6e848385))
+* **deps:** update frontend OpenTelemetry to v3 and move to sdk-trace ([#327](https://github.com/fjcloudaiconsulting/ziftbook/issues/327)) ([e049225](https://github.com/fjcloudaiconsulting/ziftbook/commit/e0492255623bdfa314f0fc61b4f3ca49d78c27fd))
+* **deps:** update npm non-major ([#274](https://github.com/fjcloudaiconsulting/ziftbook/issues/274)) ([4c75e81](https://github.com/fjcloudaiconsulting/ziftbook/commit/4c75e8149543cf97f88438d85209e8a0ed5892dc))
+* **deps:** update opentelemetry ([#313](https://github.com/fjcloudaiconsulting/ziftbook/issues/313)) ([0942e15](https://github.com/fjcloudaiconsulting/ziftbook/commit/0942e159dea087ae8a81a1c49de8a17d68d1f18c))
+* **deps:** update python non-major ([#315](https://github.com/fjcloudaiconsulting/ziftbook/issues/315)) ([a45bfa5](https://github.com/fjcloudaiconsulting/ziftbook/commit/a45bfa530560b58ac445ad40cb4bf7597c365dfb))
+* supply-chain and configuration hardening (ZB-07, ZB-22, ZB-23, ZB-24, ZB-26) ([#332](https://github.com/fjcloudaiconsulting/ziftbook/issues/332)) ([1db3f2b](https://github.com/fjcloudaiconsulting/ziftbook/commit/1db3f2bd1ccde3217663a198da497d74bba93c2b))
+* **web:** security headers, request ids and a nonce-based CSP (ZB-28, ZB-29, ZB-30, ZB-12) ([#335](https://github.com/fjcloudaiconsulting/ziftbook/issues/335)) ([4b29f61](https://github.com/fjcloudaiconsulting/ziftbook/commit/4b29f61cb00892225d446f95fe60e6ee8aa93e35))
+
 ## [0.30.0](https://github.com/fjcloudaiconsulting/ziftbook/compare/v0.29.0...v0.30.0) (2026-10-22)
 
 

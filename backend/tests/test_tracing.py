@@ -198,7 +198,7 @@ def test_t5_send_failure_span(mailgun_replies: dict[str, int | Exception], spans
     mailgun_replies[address] = 400
 
     with pytest.raises(requests.HTTPError):
-        mail.deliver("hello", address, "subject", "body")
+        mail.deliver("hello", address, "subject", "body", "<p>body</p>")
 
     send_span = _one(spans(), name="email send")
     assert send_span.events == ()
@@ -491,7 +491,7 @@ def test_t12_incoming_traceparent_is_the_parent(people: People, spans: Spans) ->
     assert format(server.parent.span_id, "016x") == parent_span_id
 
 
-# INFRA-106: the telemetry standard (cloud-infra docs/architecture.md, Telemetry). FastAPI's native
+# INFRA-106: the telemetry standard (in the infrastructure repository). FastAPI's native
 # HTTP metrics on, behind an attribute allowlist; the SERVER span stays the app's own.
 
 

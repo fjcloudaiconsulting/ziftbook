@@ -68,6 +68,29 @@ def test_admin_routes_are_the_allowlist() -> None:
         ("POST", "/api/admin/session/second-factor"),
         ("POST", "/api/admin/totp/enrolment"),
         ("POST", "/api/admin/totp/enrolment/confirm"),
+        # ZIF-73, on admin_router
+        ("GET", "/api/admin/businesses"),
+        ("GET", "/api/admin/businesses/{tenant_id}"),
+        # ZIF-297, on admin_write_router
+        ("POST", "/api/admin/businesses"),
+        # ZIF-73, on admin_write_router
+        ("POST", "/api/admin/businesses/{tenant_id}/suspension"),
+        ("POST", "/api/admin/businesses/{tenant_id}/reactivation"),
+        # ZIF-78, on admin_router
+        ("GET", "/api/admin/plans"),
+        ("GET", "/api/admin/billing"),
+        ("GET", "/api/admin/businesses/{tenant_id}/billing"),
+        # ZIF-78, on admin_write_router
+        ("POST", "/api/admin/plans"),
+        ("PUT", "/api/admin/plans/{plan_id}"),
+        ("POST", "/api/admin/plans/{plan_id}/archive"),
+        ("PUT", "/api/admin/billing"),
+        ("PUT", "/api/admin/businesses/{tenant_id}/overrides/{key}"),
+        ("DELETE", "/api/admin/businesses/{tenant_id}/overrides/{key}"),
+        ("POST", "/api/admin/businesses/{tenant_id}/offers/{plan_id}"),
+        ("DELETE", "/api/admin/businesses/{tenant_id}/offers/{plan_id}"),
+        ("PUT", "/api/admin/businesses/{tenant_id}/grant"),
+        ("DELETE", "/api/admin/businesses/{tenant_id}/grant"),
     }
     # The password alone reaches only these: a later route on admin_half_router fails here.
     assert {

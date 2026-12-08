@@ -214,35 +214,70 @@ USERS_POLICIES = [
 # Every SECURITY DEFINER function ziftbook_app may EXECUTE, in any schema but the system ones, by
 # name and identity arguments. Read from the migrated database. ZIF-146 adds the account-session
 # functions on purpose: each is keyed by a live session hash or a just-verified password hash, takes
-# no email, name or query, and answers about no one but the session's own holder.
+# no email, name or query, and answers about no one but the session's own holder. The three contact
+# email functions (ZIF-232, 0086) are no directory read: they read no users and see only the
+# caller's business.
 DEFINERS = [
     "public.accept_invite(p_token_hash bytea, p_password_hash text, p_name text)",
     "public.account_by_email(p_email text)",
+    # ZIF-78 (0106): keyed by an admin session with a fresh second factor; write plans, the billing
+    # settings and one business's overrides, offers and grant; read no user.
+    "public.admin_archive_plan(p_id_hash bytea, p_id uuid)",
+    # ZIF-297: only a live, freshly verified admin may create an ordinary owner.
+    "public.admin_create_business(p_id_hash bytea, p_email text, p_locale text, "
+    "p_business_name text, p_country text, p_currency text, p_name text)",
+    "public.admin_end_grant(p_id_hash bytea, p_tenant uuid)",
+    "public.admin_grant_plan(p_id_hash bytea, p_tenant uuid, p_plan uuid, p_ends timestamp with time zone, p_reason text)",  # noqa: E501
+    "public.admin_offer_plan(p_id_hash bytea, p_tenant uuid, p_plan uuid, p_coupon text, p_reason text)",  # noqa: E501
+    "public.admin_remove_override(p_id_hash bytea, p_tenant uuid, p_key text)",
+    "public.admin_save_plan(p_id_hash bytea, p_id uuid, p_slug text, p_name jsonb, p_price text, p_values jsonb, p_public boolean)",  # noqa: E501
+    "public.admin_set_billing(p_id_hash bytea, p_default uuid, p_trial uuid, p_days integer)",
+    "public.admin_set_override(p_id_hash bytea, p_tenant uuid, p_key text, p_value jsonb, p_expires timestamp with time zone, p_reason text)",  # noqa: E501
+    "public.admin_withdraw_offer(p_id_hash bytea, p_tenant uuid, p_plan uuid)",
     "public.begin_totp_enrolment(p_id_hash bytea, p_ticket_proof bytea, p_secret_ct bytea, p_proof bytea)",  # noqa: E501
+    "public.cancel_contact_email()",
+    "public.change_contact_email(p_email text, p_send boolean, p_requester uuid)",
+    # ZIF-102: changes only the caller's business's currency; reads and writes nothing of a user.
+    "public.change_currency(p_currency text, p_confirmed_prices integer)",
+    "public.charge_second_factor(p_id_hash bytea)",
+    "public.charge_totp_enrolment(p_id_hash bytea)",
+    "public.check_second_factor(p_id_hash bytea, p_charge uuid, p_proof bytea, p_step bigint)",
+    "public.check_totp_enrolment(p_id_hash bytea, p_charge uuid, p_proof bytea, p_step bigint, p_code_proofs bytea[])",  # noqa: E501
     "public.complete_account_sign_up(p_token_hash bytea, p_password_hash text, p_name text, p_phone text)",  # noqa: E501
     "public.complete_password_reset(p_token_hash bytea, p_password_hash text)",
     "public.complete_setup(p_email text, p_password_hash text, p_name text, p_locale text)",
     "public.complete_sign_up(p_token_hash bytea, p_password_hash text, p_business_name text, p_country text, p_currency text, p_name text)",  # noqa: E501
+    "public.confirm_contact_email(p_token_hash bytea)",
     "public.confirm_totp_enrolment(p_id_hash bytea, p_proof bytea, p_step bigint, p_code_proofs bytea[])",  # noqa: E501
     "public.email_token_live(p_token_hash bytea, p_purpose text)",
     "public.end_account_session(p_id_hash bytea)",
     "public.end_account_sessions(p_id_hash bytea)",
     "public.end_admin_session(p_id_hash bytea)",
+    # ZIF-58 (0064): keyed by the caller's own live owner session and a client id of that
+    # business; returns a timestamp or NULL; never another business's row, never a user.
+    "public.erase_client(p_session_hash bytea, p_client uuid)",
     "public.hold_account_session(p_id_hash bytea)",
     "public.needs_setup()",
     "public.own_bookings(p_id_hash bytea, p_before_starts_at timestamp with time zone, p_before_key bytea, p_limit integer)",  # noqa: E501
     "public.pass_second_factor(p_id_hash bytea, p_proof bytea, p_step bigint)",
     "public.password_unchanged(p_user_id uuid, p_hash text)",
+    "public.reactivate_business(p_id_hash bytea)",  # ZIF-73 (0100): acts on the caller's business
+    "public.resend_contact_email(p_requester uuid)",
     "public.reset_password(p_token_hash bytea, p_password_hash text)",
     "public.resolve_account_session(p_id_hash bytea)",
     "public.resolve_admin_session(p_id_hash bytea)",
+    "public.set_own_locale(p_user uuid, p_locale text)",  # ZIF-102: the caller's own language
     "public.set_own_name(p_user uuid, p_name text)",
     "public.set_own_profile(p_id_hash bytea, p_name text, p_phone text, p_set_phone boolean)",
     "public.start_account_session(p_user uuid, p_password_hash text, p_id_hash bytea, p_ip inet, p_user_agent text, p_started_by bytea)",  # noqa: E501
     "public.start_admin_session(p_user uuid, p_password_hash text, p_id_hash bytea, p_ip inet, p_user_agent text)",  # noqa: E501
     "public.start_email_token(p_purpose text, p_email text, p_locale text)",
     "public.stripe_account_tenant(p_account text)",
+    "public.suspend_business(p_id_hash bytea, p_reason text)",  # ZIF-73 (0100), as reactivate
     "public.totp_ciphertext(p_id_hash bytea)",
+    # ZIF-275 (0095): keyed by the caller's own live admin session and its setup ticket; answers
+    # only whether that enrolment stopped, reads no user.
+    "public.totp_enrolment_locked(p_id_hash bytea, p_ticket_proof bytea)",
     "public.use_recovery_code(p_id_hash bytea, p_code_proof bytea)",
 ]
 WIDENING = ' Widening it breaks the ZIF-99 directory ban, see CONTRIBUTING "Client records".'

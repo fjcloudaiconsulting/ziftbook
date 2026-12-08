@@ -69,6 +69,8 @@ def test_the_owner_lists_members_of_their_business(people: People, app: FastAPI)
                 "email": email_of(people.only_a),
                 "role": "worker",
                 "display_name": None,
+                "keeps_access": False,
+                "paused": False,
             },
             {
                 "member_id": str(member_id(people.a, people.both)),
@@ -76,6 +78,8 @@ def test_the_owner_lists_members_of_their_business(people: People, app: FastAPI)
                 "email": email_of(people.both),
                 "role": "owner",
                 "display_name": None,
+                "keeps_access": False,
+                "paused": False,
             },
             {
                 "member_id": str(member_id(people.a, people.only_b)),
@@ -83,6 +87,8 @@ def test_the_owner_lists_members_of_their_business(people: People, app: FastAPI)
                 "email": email_of(people.only_b),
                 "role": "worker",
                 "display_name": None,
+                "keeps_access": False,
+                "paused": False,
             },
         ],
         key=lambda m: str(m["member_id"]),
@@ -355,6 +361,8 @@ def test_setting_the_same_role_is_a_no_op(
         "email": email_of(people.only_a),
         "role": "worker",
         "display_name": None,
+        "keeps_access": False,
+        "paused": False,
     }
     assert worker_client.get("/api/session").status_code == 200
     assert events(migrate_engine, tenant_id=people.a, action="member_role_changed") == []
@@ -1223,6 +1231,8 @@ def test_a_member_with_a_live_appointment_cannot_be_removed(
         starts_at=now + starts,
         ends_at=now + ends,
         status=status,
+        payment_rule="choice" if status == "awaiting_payment" else None,
+        payment_due_minor=2500 if status == "awaiting_payment" else None,
         expires_at=None if expires is None else now + expires,
     )
 

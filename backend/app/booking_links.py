@@ -5,9 +5,10 @@ Every failure to find a live link is the SAME 404 `link_expired` (D4, test 6).
 import hashlib
 import json
 import logging
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
-from typing import Annotated, Any
+from typing import Annotated, Any, get_args
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
@@ -31,7 +32,7 @@ from app import (
     schedule,
 )
 from app.bookings import CLIENT_CANCEL, INSERT_EVENT, RESCHEDULE
-from app.business_settings import BusinessSettings
+from app.business_settings import BusinessSettings, Locale
 from app.cancellation import Decision
 from app.clients import Purpose
 from app.db import tenant_context
@@ -91,7 +92,7 @@ SELECT b.id AS booking_id, b.status, b.starts_at, b.ends_at, b.original_starts_a
        b.earliest_starts_at, b.reschedule_count, b.max_reschedules, b.free_cancellation_hours,
        b.reschedule_cutoff_hours, b.service_id, b.worker_id, b.worker_display_name,
        b.service_name, b.price_amount_minor, b.price_currency, b.cancellation_policy_text,
-       b.client_id, t.name AS business, now() AS now,
+       b.client_id, t.name AS business, t.suspended_at, now() AS now,
        p.amount_minor AS paid_minor, p.stripe_fee_minor,
        (SELECT count(*) FROM booking_events e
         WHERE e.booking_id = b.id AND e.event = 'rescheduled') AS moves
@@ -135,6 +136,9 @@ class BookingOut(BaseModel):
     # Stripe's fee on it, once known, and only while a client's cancel keeps it (R6's flag): the
     # page never mentions a kept fee otherwise.
     card_fee: Price | None
+    # ZIF-99. Where the client can write to the business: its own setting, null when it has none.
+    # Only ever a confirmed address: the database refuses any other (ZIF-232, 0087).
+    contact_email: str | None
 
 
 class EngineOut(BaseModel):
@@ -153,13 +157,36 @@ class EngineOut(BaseModel):
     free_until: datetime | None
 
 
+class ConsentWording(BaseModel):
+    """One locale's consent version and its wording per purpose (ZIF-159). The manage page asks to
+    confirm each pending purpose this wording covers, verbatim, and posts back the version and
+    exactly those purposes."""
+
+    policy_version: str
+    texts: dict[Purpose, str]
+
+
+# Built once: it is the catalogue's, the same for every link.
+WORDING = {
+    locale: ConsentWording(
+        policy_version=clients.policy_version_for(locale),
+        texts=clients.CONSENT_TEXTS[clients.policy_version_for(locale)],
+    )
+    for locale in get_args(Locale)
+}
+
+
 class LinkedBooking(BaseModel):
     """Never the client's name, email, phone or ids, nor the worker id, source or events: the
-    link is a bearer credential (spec S4, test 12)."""
+    link is a bearer credential (spec S4, test 12). The business's own contact email is included
+    on purpose (ZIF-99): it is the business's public address, not the client's."""
 
     booking: BookingOut
     engine: EngineOut
     pending_consents: list[Purpose]
+    # ZIF-159: the wording the confirm button confirms, per locale. A pending purpose with no
+    # wording in the page's locale is not asked, so never confirmed; its tick stays on the event.
+    consent: dict[Locale, ConsentWording]
 
 
 CONSENT_EVENT = text("""
@@ -218,6 +245,14 @@ def _decide(row: Any, policy: cancellation.Policy) -> Decision:
         decision = Decision(
             decision.can_cancel, left > 0, 100 if row.paid_minor else 0, 0, "pending", max(left, 0)
         )
+    if row.suspended_at is not None and decision.can_reschedule:
+        # ZIF-73. Last, after the pending branch rebuilds the Decision: a suspended business takes
+        # no new slot, but read and cancel stay. The copy says what decide() says when no move is
+        # possible; a pending keeps "pending".
+        key = decision.copy_key
+        if row.status != "pending":
+            key = key.removesuffix("_reschedule") + "_no_reschedule"
+        decision = replace(decision, can_reschedule=False, copy_key=key, reschedules_left=0)
     return decision
 
 
@@ -252,14 +287,16 @@ def _event(
     )
 
 
-def _view(row: Any, decision: Decision, zone: str, consents: list[Purpose]) -> LinkedBooking:
+def _view(
+    row: Any, decision: Decision, settings: BusinessSettings, consents: list[Purpose]
+) -> LinkedBooking:
     paid = row.paid_minor
     return LinkedBooking(
         booking=BookingOut(
             id=row.booking_id,
             status=row.status,
             business=row.business,
-            timezone=zone,
+            timezone=settings.timezone,
             starts_at=row.starts_at,
             ends_at=row.ends_at,
             original_starts_at=row.original_starts_at,
@@ -273,6 +310,7 @@ def _view(row: Any, decision: Decision, zone: str, consents: list[Purpose]) -> L
                 if payments.KEEP_CARD_FEE_ON_CLIENT_CANCEL and row.stripe_fee_minor is not None
                 else None
             ),
+            contact_email=settings.contact_email,
         ),
         engine=EngineOut(
             can_cancel=decision.can_cancel,
@@ -296,6 +334,7 @@ def _view(row: Any, decision: Decision, zone: str, consents: list[Purpose]) -> L
             ),
         ),
         pending_consents=consents,
+        consent=WORDING,
     )
 
 
@@ -334,10 +373,10 @@ def read(request: Request) -> LinkedBooking:
     tenant_id, token_hash = _enter(request, "booking_link_read", READ_LIMIT, READ_WINDOW)
     with tenant_context(tenant_id) as db:
         row = resolve(db, token_hash)
-        zone = business_settings.read(db).timezone
+        settings = business_settings.read(db)
         decision = _decide(row, _policy(row))
         consents = pending_consents(db, row.booking_id, row.client_id)
-    return _view(row, decision, zone, consents)
+    return _view(row, decision, settings, consents)
 
 
 class AvailabilityOut(BaseModel):
@@ -463,7 +502,7 @@ def cancel(body: CancelIn, request: Request) -> LinkedBooking:
             bookings.email_merchants(
                 db, tenant_id, row.booking_id, row.worker_id, "booking_client_cancelled"
             )
-            zone = business_settings.read(db).timezone
+            settings = business_settings.read(db)
     except OperationalError:
         raise ApiError(503, "busy") from None
     logger.info("booking cancelled by client", extra={"booking_id": str(row.booking_id)})
@@ -471,7 +510,7 @@ def cancel(body: CancelIn, request: Request) -> LinkedBooking:
     # allowed -- the response carries what just happened, and every later call answers 404.
     final_row = SimpleNamespace(**{**dict(row._mapping), "status": changed.status})
     final = Decision(False, False, decision.refund_pct, 0, decision.copy_key, 0)
-    return _view(final_row, final, zone, [])
+    return _view(final_row, final, settings, [])
 
 
 class RescheduleIn(BaseModel):
@@ -534,7 +573,9 @@ def reschedule(body: RescheduleIn, request: Request) -> LinkedBooking:
                 ):
                     raise ApiError(409, "slot_taken") from None
                 raise
-            if changed is None:  # the echo was stale under our own lock: the CHECK is the backstop
+            # The echo was stale under our own lock (the CHECK is the backstop), or the client is
+            # erased (ZIF-58; its links are deleted then, so this is the statement's own guard).
+            if changed is None:
                 raise ApiError(409, "changed")
             _event(
                 db,
@@ -591,12 +632,18 @@ def reschedule(body: RescheduleIn, request: Request) -> LinkedBooking:
     except OperationalError:
         raise ApiError(503, "busy") from None
     logger.info("booking rescheduled", extra={"booking_id": str(row.booking_id)})
-    return _view(new_row, new_decision, zone, consents)
+    return _view(new_row, new_decision, settings, consents)
 
 
 class ConsentsIn(BaseModel):
+    """The version the page rendered (its locale is in it: "<version>/<locale>") and the purposes
+    it showed wording for. Never the wording: the server looks that up, so the evidence is not the
+    caller's to write."""
+
     model_config = STRICT
     booking_id: Annotated[UUID, Field(strict=False)]
+    policy_version: clients.PolicyVersion
+    purposes: Annotated[list[Purpose], Field(min_length=1)]
 
 
 @router.post(
@@ -608,8 +655,14 @@ def confirm_consents(body: ConsentsIn, request: Request) -> LinkedBooking:
     """D11: the explicit confirmation click, never the link click itself. Confirms the grants
     ticked at booking (the `created` event's true values), minus any later withdrawal, and records
     them with `clients.record_consents(source='booking_page', ...)`. Runs once per booking: a
-    second click finds nothing pending and changes nothing (idempotent, test 26)."""
+    second click finds nothing pending and changes nothing (idempotent, test 26).
+
+    ZIF-159: the stored wording is the one the CONFIRMING person was shown, in their page's
+    locale, not the booking-time version: that one is the guest's, kept on the `created` event,
+    and whoever clicks here may read another language. Only the purposes the page showed are
+    confirmed, each with its own text; a posted purpose the version has no wording for is a 422."""
     tenant_id, token_hash = _enter(request, "booking_link_write", WRITE_LIMIT, WRITE_WINDOW)
+    clients.require_offered(body.policy_version, body.purposes)
     origin_ip, user_agent = auth.origin(request)
     try:
         with tenant_context(tenant_id) as db:
@@ -617,22 +670,27 @@ def confirm_consents(body: ConsentsIn, request: Request) -> LinkedBooking:
             row = resolve(db, token_hash)
             if body.booking_id != row.booking_id:
                 raise ApiError(409, "link_changed")
-            event = db.execute(CONSENT_EVENT, {"id": row.booking_id}).first()
-            purposes = pending_consents(db, row.booking_id, row.client_id)
-            if not purposes or event is None:
+            pending = pending_consents(db, row.booking_id, row.client_id)
+            # A purpose ticked at booking and shown here; a shown one no longer pending is not.
+            purposes = sorted(set(pending) & set(body.purposes))
+            if not purposes:
                 raise ApiError(409, "nothing_to_confirm")
+            # A tick the page had no wording for (a legacy sms or whatsapp) stays on the `created`
+            # event, unconfirmed; this confirm closes the ask (D11), so count it, never name it.
+            if unasked := len(set(pending) - set(purposes)):
+                logger.info("consent confirmed with ticks left unasked", extra={"unasked": unasked})
             clients.record_consents(
                 db,
                 client_id=row.client_id,
-                policy_version=event.policy_version,
+                policy_version=body.policy_version,
                 purposes=dict.fromkeys(purposes, True),
                 source="booking_page",
                 ip=origin_ip,
                 user_agent=user_agent,
             )
             _event(db, row.booking_id, "consent_confirmed", origin_ip, user_agent)
-            zone = business_settings.read(db).timezone
+            settings = business_settings.read(db)
             decision = _decide(row, _policy(row))
     except OperationalError:
         raise ApiError(503, "busy") from None
-    return _view(row, decision, zone, [])
+    return _view(row, decision, settings, [])

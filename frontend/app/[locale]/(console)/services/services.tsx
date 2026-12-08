@@ -7,6 +7,7 @@ import {
   type MemberOut,
   type ServiceOut,
   membersList,
+  paymentsAccount,
   servicesCreate,
   servicesList,
   servicesRead,
@@ -14,7 +15,8 @@ import {
   servicesUpdate,
 } from "@/api-client";
 import { Link, useRouter } from "@/i18n/navigation";
-import { archivedDate } from "@/lib/console";
+import { hasFeature } from "@/lib/billing";
+import { archivedDate, tabKeyTarget } from "@/lib/console";
 import { currencySign, formatMoney, parseMoney, priceText, signFirst } from "@/lib/money";
 import { photoChange, savePhotoError } from "@/lib/photo-upload";
 import { type Placeholder, PLACEHOLDERS, placeholderFor } from "@/lib/placeholders";
@@ -27,12 +29,15 @@ import {
   LOCALES,
   type NameMap,
   needsWorkerWarning,
+  PAYMENT_RULES,
+  type PaymentRule,
+  paymentRuleView,
   serviceBody,
   type ServiceForm,
   serviceName,
 } from "@/lib/services";
 
-import { SignedOutBanner, useConsole } from "../../_ui/console";
+import { FeatureNote, SignedOutBanner, useConsole } from "../../_ui/console";
 import { Banner, FieldError, Heading, Mark, problem, Submit } from "../../_ui/parts";
 import { ServiceTile } from "../../_ui/service-tile";
 import { type PhotoError, type PhotoField, PhotoFieldset } from "./photo-field";
@@ -292,7 +297,7 @@ export function Services() {
 
 /* ---------------------------------- Form ---------------------------------- */
 
-type Errors = Partial<Record<"name" | "price" | "duration" | "gap", string>> & { banner?: string };
+type Errors = Partial<Record<"name" | "price" | "duration" | "gap" | "deposit", string>> & { banner?: string };
 
 function emptyNameMap(): Record<Locale, string> {
   return { en: "", nl: "", pt: "" };
@@ -338,13 +343,8 @@ function LangField({
   // tab sits in the page's Tab order, and Left/Right/Home/End move both the selection and focus
   // between the other two.
   function onTabKeyDown(event: KeyboardEvent, loc: Locale) {
-    const index = LOCALES.indexOf(loc);
-    let nextIndex: number;
-    if (event.key === "ArrowRight") nextIndex = (index + 1) % LOCALES.length;
-    else if (event.key === "ArrowLeft") nextIndex = (index - 1 + LOCALES.length) % LOCALES.length;
-    else if (event.key === "Home") nextIndex = 0;
-    else if (event.key === "End") nextIndex = LOCALES.length - 1;
-    else return;
+    const nextIndex = tabKeyTarget(event.key, LOCALES.indexOf(loc), LOCALES.length);
+    if (nextIndex === null) return;
     event.preventDefault();
     const next = LOCALES[nextIndex];
     setActive(next);
@@ -448,7 +448,7 @@ function ServiceFormBody(props: Props) {
   const consoleForm = useTranslations("Form");
   const locale = useLocale();
   const router = useRouter();
-  const { call, session, settings } = useConsole();
+  const { call, session, settings, entitlements } = useConsole();
   const currencyName = useCurrencyName(session.currency, locale);
 
   const editing = props.mode === "edit";
@@ -460,13 +460,21 @@ function ServiceFormBody(props: Props) {
   const [description, setDescription] = useState<Record<Locale, string>>(() =>
     service ? { ...emptyNameMap(), ...(service.description as NameMap) } : emptyNameMap(),
   );
-  const [price, setPrice] = useState(() => (service ? priceText(service.price.amount_minor, locale) : ""));
+  const [price, setPrice] = useState(() => (service ? priceText(service.price.amount_minor, service.price.currency, locale) : ""));
   const [duration, setDuration] = useState(() => (service ? String(service.duration_minutes) : "45"));
   const [gap, setGap] = useState<"default" | "fixed">(() => (service?.buffer_minutes != null ? "fixed" : "default"));
   const [fixedGap, setFixedGap] = useState(() => (service?.buffer_minutes != null ? String(service.buffer_minutes) : "0"));
   // null: not picked yet, so a new service follows the name rule as the owner types (design 4c).
   const [picked, setPicked] = useState<Placeholder | null>(service ? service.placeholder : null);
   const placeholder = picked ?? placeholderFor(name);
+  const [paymentRule, setPaymentRule] = useState<PaymentRule>(service?.payment_rule ?? "choice");
+  const [depositPct, setDepositPct] = useState(() => (service?.deposit_pct != null ? String(service.deposit_pct) : "30"));
+  // null: not read yet (or the switch is off, so there is nothing to read): no hint until known.
+  const [stripeReady, setStripeReady] = useState<boolean | null>(null);
+  const deposits = hasFeature(entitlements, "deposits");
+  const online = hasFeature(entitlements, "online_payments") && settings.payment_check && stripeReady === true;
+  const onlineKnown = entitlements !== undefined && (!hasFeature(entitlements, "online_payments") || !settings.payment_check || stripeReady !== null);
+  const ruleView = paymentRuleView(paymentRule, online, deposits);
   const [photo, setPhoto] = useState<PhotoField>({ kind: "saved" });
   const [photoError, setPhotoError] = useState<PhotoError | null>(null);
   const photoErrorRef = useRef<HTMLDivElement>(null);
@@ -488,6 +496,13 @@ function ServiceFormBody(props: Props) {
       if (outcome.status === 200 && outcome.data) setMembers(outcome.data);
       else setMembersFailure(problem(outcome));
     });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    if (!settings.payment_check) return;
+    // A failed read leaves the online rules disabled: the server would offer no step either way.
+    call(() => paymentsAccount()).then((outcome) => setStripeReady(outcome.status === 200 && outcome.data?.state === "ready"));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -515,8 +530,9 @@ function ServiceFormBody(props: Props) {
     // closure and would all pass a state-based guard. The ref is set synchronously, before any
     // `await`, so only the first call in a tick ever gets past it.
     if (submitting.current) return;
-    const form: ServiceForm = { name, description, price, duration, gap, fixedGap, placeholder };
-    const result = serviceBody(form, parseMoney);
+    const form: ServiceForm = { name, description, price, duration, gap, fixedGap, placeholder, paymentRule, depositPct };
+    // A price is always in the business's currency (services.py PriceIn).
+    const result = serviceBody(form, (text) => parseMoney(text, session.currency));
     if ("errors" in result && result.errors) {
       setErrors(result.errors);
       return;
@@ -789,6 +805,72 @@ function ServiceFormBody(props: Props) {
           </div>
         )}
         {editing && <p className={styles.hint}>{t("gapEditHint")}</p>}
+      </fieldset>
+
+      <fieldset className={styles.field} style={{ border: 0, margin: 0, padding: 0 }} aria-describedby="service-pay-hint">
+        <legend className={styles.label} style={{ padding: 0 }}>
+          {t("payLegend")}
+        </legend>
+        <p className={styles.hint} id="service-pay-hint">
+          {onlineKnown && !online ? t("payOffHint") : t("payHint")}
+        </p>
+        <FeatureNote feature="online_payments" />
+        {hasFeature(entitlements, "online_payments") && <FeatureNote feature="deposits" />}
+        <div className={styles.choices} style={{ marginTop: "0.5rem" }}>
+          {PAYMENT_RULES.map((rule) => (
+            <label className={styles.choice} key={rule}>
+              <input
+                type="radio"
+                name="payment-rule"
+                checked={paymentRule === rule}
+                disabled={ruleView.disabled.includes(rule)}
+                onChange={() => {
+                  markDirty();
+                  setPaymentRule(rule);
+                }}
+              />
+              <span>
+                <b>{t(`payRules.${rule}`)}</b>
+                <em>{t(`payRuleHints.${rule}`)}</em>
+              </span>
+            </label>
+          ))}
+        </div>
+        {paymentRule === "deposit" && (
+          <div className={styles.field}>
+            <label className={styles.label} htmlFor="service-deposit">
+              {t("depositLabel")}
+            </label>
+            <div className={`${styles.input} ${styles.prefixed} ${styles.trailing}`}>
+              <span className={styles.prefix} aria-hidden="true">
+                {"%"}
+              </span>
+              <input
+                id="service-deposit"
+                type="number"
+                inputMode="numeric"
+                min={1}
+                max={99}
+                value={depositPct}
+                disabled={!online || !deposits}
+                onChange={(event) => {
+                  markDirty();
+                  setDepositPct(event.target.value);
+                }}
+                aria-invalid={errors.deposit ? true : undefined}
+                aria-describedby={errors.deposit ? "service-deposit-error" : "service-deposit-hint"}
+              />
+            </div>
+            {errors.deposit ? (
+              <FieldError id="service-deposit-error">{t("depositRange")}</FieldError>
+            ) : (
+              <p className={styles.hint} id="service-deposit-hint">
+                {t("depositHint")}
+              </p>
+            )}
+          </div>
+        )}
+        {onlineKnown && ruleView.waits && <Banner tone="note">{t("payWaits")}</Banner>}
       </fieldset>
 
       <fieldset className={styles.field} style={{ border: 0, margin: 0, padding: 0 }}>

@@ -5,7 +5,7 @@ import type { ReactNode, Ref } from "react";
 
 import type { BookingPageOut } from "@/api-client";
 import { addDays, localDay, localWhen } from "@/lib/booking-link";
-import { cancellationState, freeNamed, nextWeekDisabled, ownPolicyText, type PaymentChoice, slotsFor } from "@/lib/booking-page";
+import { cancellationState, freeNamed, nextWeekDisabled, ownPolicyText, type PaymentChoice, type payOffer, slotsFor } from "@/lib/booking-page";
 import { formatMoney } from "@/lib/money";
 import { type Locale } from "@/lib/services";
 import { zoneCity } from "@/lib/week";
@@ -27,6 +27,8 @@ export type Done = {
   email: string | null;
   /** What was done with the card: checked, nothing charged, or paid. null: the business takes no payment online. */
   payment: "checked" | "paid" | null;
+  /** ZIF-62: what Pay now charged when it differs from the price (a deposit); absent: the price. */
+  offer?: ReturnType<typeof payOffer> | null;
 };
 
 /** Step 3's "who" choice (ZIF-100): only when the time was picked under "Anyone available" on a
@@ -47,7 +49,7 @@ export function WhoAt({
   banner: { tone: "note" | "error"; text: string } | null;
   zone: string;
   dLocale: string;
-  t: ReturnType<typeof useTranslations>;
+  t: ReturnType<typeof useTranslations<"BookingPage">>;
   onPick(id: string | null): void;
 }) {
   const named = s2.slot && s2.worker === "any" && s2.service.workers.length > 1 ? freeNamed(s2.service.workers, s2.free) : [];
@@ -107,7 +109,7 @@ export function Picker({
   banner: { tone: "note" | "error"; text: string } | null;
   dLocale: string;
   zone: string;
-  t: ReturnType<typeof useTranslations>;
+  t: ReturnType<typeof useTranslations<"BookingPage">>;
   onWorker(id: string): void;
   onWeek(delta: number): void;
   onDay(day: string): void;
@@ -220,7 +222,7 @@ export function Terms({
   businessLanguage: Locale;
   /** Further lines (termsLines), each with {biz}. */
   extra: "termsPaymentFee"[];
-  t: ReturnType<typeof useTranslations>;
+  t: ReturnType<typeof useTranslations<"BookingPage">>;
 }) {
   const c = page.cancellation;
   const ownText = ownPolicyText(c.text, locale, businessLanguage);
@@ -296,7 +298,7 @@ export function DoneScreen({
   locale: Locale;
   dLocale: string;
   zone: string;
-  t: ReturnType<typeof useTranslations>;
+  t: ReturnType<typeof useTranslations<"BookingPage">>;
   onAgain(): void;
 }) {
   // Only these two are a booking; the caller (doneState) never sends another.
@@ -329,7 +331,17 @@ export function DoneScreen({
             {done.worker?.display_name && `${done.worker.display_name} · `}
             {price}
           </li>
-          {done.payment && <li>{t(done.payment === "paid" ? "donePaid" : page.payment?.check_with === "setup" ? "doneCheckedSetup" : "doneChecked", { price })}</li>}
+          {done.payment === "paid" && done.offer?.rest ? (
+            <li>{t("doneDeposit", { deposit: formatMoney(done.offer.due.amount_minor, done.offer.due.currency, locale), rest: formatMoney(done.offer.rest.amount_minor, done.offer.rest.currency, locale) })}</li>
+          ) : (
+            done.payment && (
+              <li>
+                {t(done.payment === "paid" ? "donePaid" : page.payment?.check_with === "setup" ? "doneCheckedSetup" : "doneChecked", {
+                  price: done.payment === "paid" && done.offer ? formatMoney(done.offer.due.amount_minor, done.offer.due.currency, locale) : price,
+                })}
+              </li>
+            )
+          )}
         </ul>
         <p className={styles.hint}>{t("spam")}</p>
         <button className={`${styles.button} ${styles.secondary}`} type="button" onClick={onAgain}>
@@ -346,6 +358,7 @@ export function DoneScreen({
 export function ResumeView({
   page,
   price,
+  offer,
   payment,
   choice,
   busy,
@@ -362,6 +375,7 @@ export function ResumeView({
 }: {
   page: Pick<BookingPageOut, "name" | "payment">;
   price: { amount_minor: number; currency: string };
+  offer: ReturnType<typeof payOffer>;
   payment: BookingPageOut["payment"];
   choice: PaymentChoice;
   busy: boolean;
@@ -370,7 +384,7 @@ export function ResumeView({
   aside: ReactNode;
   stepRef: Ref<PayHandle>;
   locale: string;
-  t: ReturnType<typeof useTranslations>;
+  t: ReturnType<typeof useTranslations<"BookingPage">>;
   onChoice(choice: PaymentChoice): void;
   onSend(): void;
   onChange(): void;
@@ -395,7 +409,7 @@ export function ResumeView({
                 }}
               >
                 {banner && <Banner tone={banner.tone}>{banner.text}</Banner>}
-                <PaymentStep ref={stepRef} payment={payment} price={price} locale={locale} biz={page.name} choice={choice} busy={busy} legend={false} t={t} onChoice={onChoice} onUnavailable={onUnavailable} />
+                <PaymentStep ref={stepRef} payment={payment} price={price} offer={offer} locale={locale} biz={page.name} choice={choice} busy={busy} legend={false} t={t} onChoice={onChoice} onUnavailable={onUnavailable} />
                 <Submit busy={busy} busyLabel={label}>
                   {label}
                 </Submit>
@@ -421,7 +435,7 @@ export function ResumeView({
 
 /** The payment is still being processed: a polite live region whose text changes only when the state
  * does, so a poll that finds nothing new announces nothing. */
-export function Processing({ aside, t }: { aside: ReactNode; t: ReturnType<typeof useTranslations> }) {
+export function Processing({ aside, t }: { aside: ReactNode; t: ReturnType<typeof useTranslations<"BookingPage">> }) {
   return (
     <div className={styles.bookingLayout}>
       <div className={styles.flowCol}>

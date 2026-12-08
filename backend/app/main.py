@@ -1,8 +1,9 @@
+import asyncio
+import contextlib
 import ipaddress
 import json
 import logging
 import re
-import threading
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -10,6 +11,7 @@ from contextlib import asynccontextmanager
 from typing import Any
 from urllib.parse import urlsplit
 
+import psycopg
 from fastapi import APIRouter, FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -17,7 +19,7 @@ from fastapi.routing import APIRoute
 from opentelemetry import trace
 from opentelemetry.trace import SpanKind
 from pydantic import BaseModel
-from sqlalchemy import create_engine, event, text
+from sqlalchemy import create_engine, event
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from starlette.middleware.body_limit import RequestBodyLimitMiddleware
@@ -27,14 +29,21 @@ from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 from app import (
     accounts,
     admin_auth,
+    admin_billing,  # noqa: F401  its routes are on admin_auth's routers
+    admin_businesses,  # noqa: F401  its routes are on admin_auth.admin_router
     audit,
     auth,
     availability,
+    billing,
     booking_links,
     booking_page,
     bookings,
+    business_currency,
     business_settings,
     clients,
+    contact_email,
+    csp_reports,
+    entitlements,
     invites,
     limits,
     logs,
@@ -52,6 +61,7 @@ from app import (
 )
 from app.config import (
     DatabaseSettings,
+    LedgerBucketSettings,
     MailSettings,
     Settings,
     StorageSettings,
@@ -71,8 +81,14 @@ WRITE = {"POST", "PUT", "PATCH", "DELETE"}
 # The largest legitimate bodies are NoteChange (clients.py, ~48.0 KB worst case, astral characters
 # escaped by json.dumps) and ServiceIn (~47.6 KB); a browser sends raw UTF-8 (~21 KB worst).
 MAX_BODY = 64 * 1024
-# ZIF-158: Stripe's events dwarf anything a browser sends. The webhook alone gets this cap.
+# ZIF-158: Stripe's events dwarf anything a browser sends. The webhooks alone get this cap (ZIF-79:
+# the platform billing one too).
 WEBHOOK_MAX_BODY = 256 * 1024
+# ZIF-99. Body fields whose refusal has its own 422 code, per route (method, path template), so the
+# console can mark the one field the API refused. Every other refusal is invalid_request.
+FIELD_CODES: dict[tuple[str, str | None], dict[str, str]] = {
+    ("PUT", "/api/settings"): {"contact_email": "contact_email_invalid"},
+}
 # ZB-16. The API's connection pool, sized against what draws on it. Sync routes and dependencies run
 # on anyio's default thread limiter (40 threads; the app configures no other), so up to 40 requests
 # can want a connection at once. They share at most 15, SQLAlchemy's defaults made explicit (5 kept
@@ -94,31 +110,69 @@ logger = logging.getLogger(__name__)
 # ZB-13. The public dependencies probe answers from its last result for this long, "unavailable"
 # included, so a flood costs the database one SELECT per window and the log one line per window.
 PROBE_TTL = 5.0
-# (monotonic checked_at, ok). The lock guards only this read and write, never the database call:
-# holding it there would queue every request behind one slow probe. Probes racing at expiry each
-# run, bounded by the 2s statement and 5s connect timeouts.
+# ZIF-160. One probe answers within this, whatever the database does: the deadline cancels it in
+# any phase (connect, TLS, login, query, a frozen server whose kernel still acknowledges). Inside
+# the 5s the post-deploy smoke allows.
+PROBE_DEADLINE = 4.0
+# Well inside the deadline, and room for a slow but healthy login (a fresh connection each time).
+PROBE_CONNECT_TIMEOUT = 3
+# (monotonic checked_at, ok), failures included.
 _probe: tuple[float, bool] | None = None
-# Single flight: set under the lock by the one caller that probes. Callers arriving meanwhile answer
-# the last result while it is younger than 2 * PROBE_TTL (else unavailable, as with none yet) and
-# neither probe nor log. The one probing thread may wait on a pooled connection (POOL_TIMEOUT, 5s);
-# the others never do, and the pool's behaviour for every other route is left alone.
+# Single flight: set by the one caller that probes, cleared when its probe ends, which is within
+# PROBE_DEADLINE. Callers arriving meanwhile answer the last result while it is younger than
+# 2 * PROBE_TTL (else unavailable, as with none yet) and neither probe nor log.
 _probing = False
-_probe_lock = threading.Lock()
+# A timed-out probe's cancellation runs on after its caller answered (the driver may first ask the
+# server to cancel the query, bounded by its own timeouts); this keeps the task referenced.
+_abandoned: set[asyncio.Task[None]] = set()
 _now = time.monotonic
 
 
 def reset_dependencies_probe() -> None:
     global _probe, _probing
-    with _probe_lock:
-        _probe = None
-        _probing = False
+    _probe = None
+    _probing = False
+
+
+async def _select_1(conninfo: str) -> None:
+    # A fresh connection on the app's URL and role, outside its pool: the probe never waits on,
+    # holds or wedges a pool slot, and the pool's settings stay as they are for every other route.
+    async with await psycopg.AsyncConnection.connect(
+        conninfo, autocommit=True, connect_timeout=PROBE_CONNECT_TIMEOUT
+    ) as conn:
+        await conn.execute("SET statement_timeout = '2s'")
+        await conn.execute("SELECT 1")
+
+
+async def _database_ok() -> bool:
+    try:
+        bind = SessionLocal.kw["bind"]
+        if bind is None:
+            raise RuntimeError("no database engine bound")
+        conninfo = bind.url.set(drivername="postgresql").render_as_string(hide_password=False)
+        probe = asyncio.create_task(_select_1(conninfo))
+        # Not wait_for: it would wait out the cancellation too, past the deadline.
+        if not (await asyncio.wait({probe}, timeout=PROBE_DEADLINE))[0]:
+            probe.cancel()
+            _abandoned.add(probe)
+            probe.add_done_callback(_abandoned.discard)
+            logger.error("dependencies probe timed out", extra={"dependency": "database"})
+            return False
+        probe.result()
+        return True
+    except Exception:
+        logger.error("dependencies unhealthy", extra={"dependency": "database"}, exc_info=True)
+        return False
 
 
 access_logger = logging.getLogger("app.access")
 
 
+WEBHOOK_PATHS = {payments.WEBHOOK_PATH, billing.WEBHOOK_PATH}
+
+
 def body_cap(path: str) -> int:
-    return WEBHOOK_MAX_BODY if path == payments.WEBHOOK_PATH else MAX_BODY
+    return WEBHOOK_MAX_BODY if path in WEBHOOK_PATHS else MAX_BODY
 
 
 class PathBodyLimit:
@@ -130,7 +184,7 @@ class PathBodyLimit:
         self.webhook = RequestBodyLimitMiddleware(app, max_body_size=WEBHOOK_MAX_BODY)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        webhook = scope["type"] == "http" and scope["path"] == payments.WEBHOOK_PATH
+        webhook = scope["type"] == "http" and scope["path"] in WEBHOOK_PATHS
         await (self.webhook if webhook else self.default)(scope, receive, send)
 
 
@@ -205,8 +259,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     totp_key = totp.key_state()
     rate_limit_key = limits.key_state()
     storage_on = StorageSettings().configured()
+    photo_budget = photos.budget()  # ZIF-230: logs an ERROR itself when too small
+    proc_hardening = photos.harden()  # ZIF-230: ditto when it fails
     role = database_role()  # ZB-08
     payments_on = StripeSettings().configured()
+    ledger_on = bool(LedgerBucketSettings().erasure_ledger_bucket)
     # Here, not at import: `python -m app.main` prints the OpenAPI document to stdout.
     logger.info(
         "api started",
@@ -224,8 +281,15 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             "rate_limit_key": rate_limit_key,
             # "off": photo uploads answer 503 photos_unavailable (ZIF-133).
             "storage": "on" if storage_on else "off",
+            # ZIF-230. "tight": the pod's memory limit cannot hold the API and a photo decode.
+            "photo_budget": photo_budget,
+            # ZIF-230. "on": no process of this uid (a photo decoder) reads this one through /proc.
+            # "failed": photo decodes answer 503 busy.
+            "proc_hardening": proc_hardening,
             # "off": owner payment routes answer 503 and booking pages book with no payment step.
             "payments": "on" if payments_on else "off",
+            # ZIF-58. "off": erasure answers 503 erasure_unavailable outside localhost.
+            "erasure_ledger": "on" if ledger_on else "off",
             # ZB-08. The role the API's queries run as: ziftbook_app, never the worker's.
             "database_role": role,
         },
@@ -263,9 +327,18 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         logger.warning("storage unset: photo uploads refused")
     if not payments_on:
         logger.warning("stripe unset: payments off")
+    if not ledger_on:
+        logger.warning("erasure ledger unset: erasure unavailable outside localhost")
+    # ZIF-236: report drop counts are written within two minutes even if no report follows them.
+    drop_timer = asyncio.create_task(csp_reports.flush_drops_every())
     try:
         yield
     finally:
+        drop_timer.cancel()
+        # Whatever ended the timer, the final flush and the engine's dispose below still run.
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await drop_timer
+        csp_reports.flush_drops_now()
         try:
             SessionLocal.configure(bind=None)
             engine.dispose()
@@ -287,40 +360,28 @@ def create_app() -> FastAPI:
     # Unauthenticated: a coarse code only, never the driver message or host.
     # The 503 is the Error shape (the contract requires it), so unlike TBD's it does not name the
     # dependency; the log line does.
-    # The result is cached for PROBE_TTL and the probe is time-bounded (ZB-13).
+    # The result is cached for PROBE_TTL and the probe is time-bounded (ZB-13, ZIF-160).
     @router.get(
         "/health/dependencies",
         tags=["health"],
         response_model=Dependencies,
         responses={503: {"model": Error}},
     )
-    def dependencies() -> Any:
+    async def dependencies() -> Any:
+        # Async (ZIF-160): the probe is cancellable at its deadline and holds no request thread.
+        # On the event loop, so the check and set of _probing below cannot interleave.
         global _probe, _probing
-        with _probe_lock:
-            cached = _probe
-            probe_now = not _probing and (cached is None or _now() - cached[0] >= PROBE_TTL)
-            if probe_now:
-                _probing = True
-        if probe_now:
-            ok = True
+        cached = _probe
+        if not _probing and (cached is None or _now() - cached[0] >= PROBE_TTL):
+            _probing = True
             try:
-                with SessionLocal() as session:
-                    # SET LOCAL ends with this transaction; the pooled connection keeps its default.
-                    session.execute(text("SET LOCAL statement_timeout = '2s'"))
-                    session.execute(text("SELECT 1"))
-            except Exception:
-                ok = False
-                logger.error(
-                    "dependencies unhealthy", extra={"dependency": "database"}, exc_info=True
-                )
+                ok = await _database_ok()
+                cached = _probe = (_now(), ok)
             finally:
-                with _probe_lock:
-                    _probe = (_now(), ok)
-                    _probing = False
-        else:
-            # Fresh, or another caller's probe is in flight. That one can hang (pool_timeout, a
-            # half-open socket), so its last result is served only while younger than 2 * PROBE_TTL.
-            ok = cached is not None and cached[1] and _now() - cached[0] < 2 * PROBE_TTL
+                _probing = False
+        # Fresh, just probed, or another caller's probe is in flight: that one's last result is
+        # served only while younger than 2 * PROBE_TTL.
+        ok = cached is not None and cached[1] and _now() - cached[0] < 2 * PROBE_TTL
         if not ok:
             return JSONResponse({"code": "database_unavailable"}, status_code=503)
         return Dependencies(status="ok", database="ok")
@@ -339,7 +400,7 @@ def create_app() -> FastAPI:
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
-        # The telemetry standard (cloud-infra docs/architecture.md, Telemetry). Native metrics only,
+        # The telemetry standard (in the infrastructure repository). Native metrics only,
         # recorded on the MeterProvider tracing.configure() registered (its View is the attribute
         # allowlist). The app owns the SERVER span and the logs: native tracing would add a second
         # SERVER span carrying url.path and url.query, native logs export exception messages, and
@@ -362,6 +423,7 @@ def create_app() -> FastAPI:
         platform_account.router,
         audit.router,
         business_settings.router,
+        business_currency.router,
         clients.router,
         services.router,
         photos.router,
@@ -384,6 +446,11 @@ def create_app() -> FastAPI:
         admin_auth.admin_router,
         admin_auth.admin_write_router,
         setup.router,
+        csp_reports.router,
+        contact_email.router,
+        entitlements.router,
+        billing.router,
+        billing.webhook_router,
     ):
         for route in each.routes:
             if isinstance(route, APIRoute) and WRITE & set(route.methods or ()):
@@ -401,7 +468,7 @@ def create_app() -> FastAPI:
     ) -> Response:
         # CSRF defence: browsers send JSON cross-origin only after a CORS preflight, never granted.
         # Parse the media type: "text/plain; application/json" is still a plain form type.
-        media_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
+        media_type = csp_reports.media_type(request.headers.get("content-type"))
         declared = request.headers.get("content-length", "")
         # Every method, before the handler: a write that takes no body (DELETE /api/sessions) is
         # stopped only here, not by the byte counter. A non-numeric length counts as absent.
@@ -412,7 +479,15 @@ def create_app() -> FastAPI:
             len(digits) > len(str(cap)) or int(digits or "0") > cap
         ):
             response: Response = JSONResponse({"code": "content_too_large"}, status_code=413)
-        elif request.method not in ("GET", "HEAD", "OPTIONS") and media_type != "application/json":
+        elif (
+            request.method not in ("GET", "HEAD", "OPTIONS")
+            and media_type != "application/json"
+            # ZIF-236: the CSP report route alone takes the two report types. This is no CSRF
+            # defence there: a browser delivers a report cross-site with no preflight (it is not
+            # fetch()). It needs none: a cross-site report carries no cookie, the route reads none,
+            # and its only state is its own rate-limit row.
+            and not (request.url.path == csp_reports.PATH and media_type in csp_reports.MEDIA_TYPES)
+        ):
             response = JSONResponse({"code": "unsupported_media_type"}, status_code=415)
         else:
             response = await call_next(request)
@@ -451,6 +526,9 @@ def create_app() -> FastAPI:
             }
         )
         request.state.request_id = request_id
+        # ZIF-264: the address limits.hit() caps this request's limiter calls by. Set, never reset,
+        # like the context above; a sync route's thread gets a copy.
+        limits.CLIENT.set(request.client.host if request.client else "")
         started = time.perf_counter()
         status = 500  # if call_next raises, the 500 handler answers
 
@@ -512,7 +590,12 @@ def create_app() -> FastAPI:
             weekday=error.weekday,
             bookings=error.bookings,
             total=error.total,
+            feature=error.feature,
+            limit=error.limit,
+            key=error.key,
         ).model_dump(mode="json", exclude_none=True)
+        if error.feature is not None:  # ZIF-78: a flag's 402 says "limit": null, not nothing
+            body["limit"] = error.limit
         return JSONResponse(body, status_code=error.status_code, headers=error.headers)
 
     @app.exception_handler(413)
@@ -521,8 +604,18 @@ def create_app() -> FastAPI:
 
     @app.exception_handler(RequestValidationError)
     async def invalid_request(request: Request, error: RequestValidationError) -> JSONResponse:
-        # A code, not FastAPI's description of the body: errors are codes.
-        return JSONResponse({"code": "invalid_request"}, status_code=422)
+        # A code, not FastAPI's description of the body: errors are codes. A body field listed in
+        # FIELD_CODES for this route gets its own code, but only when every error is on that one
+        # field, so the page never marks a field that is not the one refused.
+        route = getattr(request.scope.get("route"), "path", None)
+        codes = FIELD_CODES.get((request.method, route), {})
+        fields = {tuple(e["loc"][:2]) for e in error.errors()}
+        code = "invalid_request"
+        if len(fields) == 1:
+            (loc,) = fields
+            if len(loc) == 2 and loc[0] == "body" and isinstance(loc[1], str):
+                code = codes.get(loc[1], code)
+        return JSONResponse({"code": code}, status_code=422)
 
     # A lock wait past the engine's lock_timeout (ZIF-114), on any route that does not catch it
     # itself. Every other OperationalError (a lost connection, say) goes on to internal_error.

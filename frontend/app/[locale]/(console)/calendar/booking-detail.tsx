@@ -5,8 +5,8 @@ import { type MouseEvent, type ReactNode, useEffect, useRef, useState } from "re
 
 import { type BookingDetailOut, bookingApprovalsRead, bookingApprovalsUpdate } from "@/api-client";
 import { Link } from "@/i18n/navigation";
-import { type Action, actionsFor, historyLabel, isPaid, isWaiting, mayDecline, paymentFact, telHref, whenParts } from "@/lib/calendar";
-import { canAnswerRequests, dateLocale } from "@/lib/console";
+import { type Action, actionsFor, feesOf, historyLabel, isPaid, isWaiting, mayDecline, paymentFact, telHref, whenParts } from "@/lib/calendar";
+import { canAnswerRequests, clientLabel, dateLocale } from "@/lib/console";
 import { formatMoney } from "@/lib/money";
 import { type Locale, type NameMap, serviceName } from "@/lib/services";
 import { localTime } from "@/lib/time-off";
@@ -15,7 +15,7 @@ import { acceptBody, declineBody, expiryLabel } from "@/lib/today";
 import { SignedOutBanner, useConsole } from "../../_ui/console";
 import styles from "../../_ui/console.module.css";
 import { openStripeDashboard } from "../../_ui/stripe-dashboard";
-import { Banner, FieldError, problem } from "../../_ui/parts";
+import { Banner, ClientName, FieldError, problem } from "../../_ui/parts";
 import uiStyles from "../../_ui/ui.module.css";
 import { CHIPS, chipOf, LoadFailure, Skeleton } from "../today";
 import css from "./calendar.module.css";
@@ -55,17 +55,18 @@ export function BookingDetail({
   /** False right after a booking was made or moved: the calendar puts focus on the booking's grid item instead. */
   focusOnOpen?: boolean;
 }) {
-  const { session, settings, call, setPendingCount } = useConsole();
+  const { session, settings, call, setPendingCount, entitlements } = useConsole();
   const t = useTranslations("Console.calendar");
   const today = useTranslations("Console.today");
   const person = useTranslations("Console.person");
+  const clients = useTranslations("Console.clients");
   const errorsT = useTranslations("Console.errors");
   const form = useTranslations("Form");
   const settingsT = useTranslations("Console.settings");
   const locale = useLocale();
   const tz = settings.timezone;
   const role = session.role === "owner" ? "owner" : "worker";
-  const canAnswer = canAnswerRequests(role, settings.workers_answer_requests);
+  const canAnswer = canAnswerRequests(role, settings.workers_answer_requests, entitlements);
 
   const [detail, setDetail] = useState<BookingDetailOut | null>(null);
   const [load, setLoad] = useState<Load | null>(null);
@@ -185,7 +186,7 @@ export function BookingDetail({
     const moved = key === "historyMoved" || key === "historyMovedTeam";
     const text = t(key, {
       actor: (params.actor as string | null) ?? t("aTeamMember"),
-      client: d.client_name,
+      client: clientLabel(d, clients("erased")),
       from: moved ? (params.sameDay ? `${params.fromTime}` : `${dayOf(params.from)} ${params.fromTime}`) : "",
       to: moved ? (params.sameDay ? `${params.toTime}` : `${dayOf(params.to)} ${params.toTime}`) : "",
     });
@@ -213,7 +214,7 @@ export function BookingDetail({
   }
 
   function paymentLine(d: BookingDetailOut) {
-    const fact = paymentFact(d.payment, locale);
+    const fact = paymentFact(d.payment, locale, d.payment_rule === "deposit" ? d.price : undefined);
     if (!fact) return null;
     const text = t(fact.failed && role !== "owner" ? "paymentRefundFailedWorker" : fact.key, fact.params);
     return (
@@ -238,6 +239,25 @@ export function BookingDetail({
           ) : (
             text
           )}
+        </dd>
+      </>
+    );
+  }
+
+  // ZIF-80: every fee on the charge, ours and Stripe's.
+  function feesLine(d: BookingDetailOut) {
+    const fees = feesOf(d.payment, locale);
+    if (!fees) return null;
+    return (
+      <>
+        <dt>{t("factFees")}</dt>
+        <dd>
+          <ul className={css.feeList}>
+            <li>{t("feeAmount", { amount: fees.amount })}</li>
+            <li>{fees.stripeFee === null ? t("feeStripePending") : t("feeStripe", { amount: fees.stripeFee })}</li>
+            <li>{t("feeZiftbook", { amount: fees.fee })}</li>
+            <li>{fees.net === null ? t("feeNetPending") : t(fees.refunded ? "feeNetBeforeRefund" : "feeNet", { amount: fees.net })}</li>
+          </ul>
         </dd>
       </>
     );
@@ -268,7 +288,7 @@ export function BookingDetail({
   );
 
   function actions(d: BookingDetailOut) {
-    const list = actionsFor(d, role, now, settings.workers_answer_requests);
+    const list = actionsFor(d, role, now, settings.workers_answer_requests, entitlements);
     // ZIF-143: where Accept and Decline sit, a worker who can't answer reads who does.
     if (d.status === "pending" && !d.expired && !canAnswer) {
       return (
@@ -280,7 +300,7 @@ export function BookingDetail({
     }
     if (list.length === 0) return null;
     const has = (a: Action) => list.includes(a);
-    const name = d.client_name;
+    const name = clientLabel(d, clients("erased"));
     // ZB-02: declining a paid request refunds it in full, so only an owner is offered it, and is told so.
     const paid = d.payment && isPaid(d.payment) ? formatMoney(d.payment.amount_minor, d.payment.currency, locale) : null;
     return (
@@ -340,7 +360,7 @@ export function BookingDetail({
             <h3 id="detail-cancel-title" tabIndex={-1}>
               {t("cancelTitle")}
             </h3>
-            <p className={uiStyles.hint}>{d.status === "pending" || d.status === "confirmed" ? t("cancelHint", { client: d.client_name }) : t("cancelHintPlain")}</p>
+            <p className={uiStyles.hint}>{d.status === "pending" || d.status === "confirmed" ? t("cancelHint", { client: name }) : t("cancelHintPlain")}</p>
             <div className={css.split}>
               {button("cancel", t("cancelAction"), "primary")}
               {button("cancel", today("keepIt"), "secondary", "", keepBooking)}
@@ -356,7 +376,7 @@ export function BookingDetail({
   return (
     <PanelFrame
       id="detail-title"
-      title={ready ? ready.client_name : t("detailTitle")}
+      title={ready ? <ClientName booking={ready} /> : t("detailTitle")}
       meta={
         chip && (
           <span className={`${styles.chip} ${chip.style}`}>
@@ -427,6 +447,7 @@ export function BookingDetail({
               </>
             )}
             {paymentLine(ready)}
+            {feesLine(ready)}
           </dl>
           {actions(ready)}
           {error && <FieldError id="detail-error">{error}</FieldError>}

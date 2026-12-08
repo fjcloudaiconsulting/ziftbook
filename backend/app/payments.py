@@ -19,6 +19,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import JSONResponse
 from opentelemetry.trace import SpanKind
+from psycopg.errors import ForeignKeyViolation
 from pydantic import BaseModel
 from sqlalchemy import Row, text
 from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError
@@ -28,7 +29,9 @@ from sqlalchemy.orm import Session
 from app import auth, bookings, business_settings, jobs, limits, logs, stripe_gateway, tracing
 from app.business_settings import BusinessSettings, Locale
 from app.config import MailSettings, StripeSettings
+from app.countries import STRIPE_CURRENCIES
 from app.db import SessionLocal, count_after_commit, tenant_context
+from app.entitlements import entitlements
 from app.errors import ApiError, Error
 from app.jobs import Job
 from app.services import STRICT, Price
@@ -43,8 +46,6 @@ WEBHOOK_PATH = "/api/stripe/webhook"
 
 # D6 (ZIF-158): who pays Stripe's fees on an account created now. Stripe fixes it at creation.
 NEW_ACCOUNT_FEE_MODE = "business_pays"
-# ZIF-59: Stripe Connect is not offered to Brazilian businesses.
-UNSUPPORTED_COUNTRIES = {"BR"}
 # Stripe's smallest charge, in minor units, per currency it publishes one for.
 MIN_CHARGE = {"EUR": 50, "USD": 50, "GBP": 30}
 # How a card is checked (decisions: the authorisation is the default, the SetupIntent the fallback
@@ -74,15 +75,22 @@ HANDLED = {"account.updated"} | INTENT_EVENTS | REFUND_EVENTS
 PAYMENT_LIMIT, PAYMENT_TOTAL_LIMIT, PAYMENT_WINDOW = 60, 600, timedelta(hours=1)
 
 ACCOUNT = text("SELECT stripe_account_id, charges_enabled FROM payment_accounts")
+# ZIF-102 (0062): a Stripe account holds its business's currency.
+ACCOUNT_CURRENCY = "fk_payment_accounts_tenant_id_currency_tenants"
 # Stripe rate-limits the platform: each business gets this many Stripe-calling requests a minute.
 STRIPE_LIMIT, STRIPE_WINDOW = 20, timedelta(minutes=1)
 
 
 class PaymentAccountOut(BaseModel):
     state: Literal["off", "none", "onboarding", "ready"]
-    country_supported: bool
+    country_supported: bool  # Stripe Connect is offered in the business's country
+    # ...and settles the business's currency there (app/countries.py STRIPE_CURRENCIES, ZIF-102)
+    currency_supported: bool
     min_amount_minor: int | None
     currency: str
+    country: str  # ZIF-80: where Stripe's own pricing page for the business is
+    platform_fee_direct: int  # ZIF-80: the plan's fees, basis points
+    platform_fee_marketplace: int
 
 
 class ConnectIn(BaseModel):
@@ -94,12 +102,22 @@ class UrlOut(BaseModel):
     url: str
 
 
-def available(db: Session, settings: BusinessSettings) -> str | None:
-    """The Stripe account id when the business takes a card check at all, else None (fail open)."""
+def takes_payments(db: Session, settings: BusinessSettings) -> str | None:
+    """The Stripe account id when Stripe is configured, the business has the step on and its
+    account takes charges, else None (fail open). Plan-free: a booking already in checkout (a
+    resume's switch) follows its snapshot, not the plan now (ZIF-78 R31)."""
     if not StripeSettings().configured() or not settings.payment_check:
         return None
     row = db.execute(ACCOUNT).first()
     return row.stripe_account_id if row is not None and row.charges_enabled else None
+
+
+def available(db: Session, settings: BusinessSettings) -> str | None:
+    """takes_payments() for a new checkout: also off while the plan has no online_payments, whatever
+    payment_check holds (ZIF-78)."""
+    if not entitlements(db).flag("online_payments"):
+        return None
+    return takes_payments(db, settings)
 
 
 def meets_minimum(amount_minor: int, currency: str) -> bool:
@@ -111,6 +129,38 @@ def meets_minimum(amount_minor: int, currency: str) -> bool:
 def offer(db: Session, settings: BusinessSettings, amount_minor: int, currency: str) -> str | None:
     """The Stripe account id when the payment step is on for this price, else None (fail open)."""
     return available(db, settings) if meets_minimum(amount_minor, currency) else None
+
+
+def due(rule: str, pct: int | None, amount_minor: int, currency: str) -> int:
+    """What a `pay` charges under a rule (ZIF-62): the price, or a deposit's pct of it, rounded half
+    up, raised to Stripe's minimum and never more than the price."""
+    if rule != "deposit" or pct is None:
+        return amount_minor
+    share = (amount_minor * pct + 50) // 100
+    return min(amount_minor, max(share, MIN_CHARGE.get(currency, 0)))
+
+
+def effective_rule(db: Session, rule: str) -> str:
+    """The rule a service is sold under now (ZIF-78): without deposits, a stored deposit or prepaid
+    rule falls back to the choice while online payments are on, else to paying in person. The
+    stored rule is kept, so an upgrade restores it; the booking snapshots this one."""
+    if rule not in ("deposit", "prepaid"):
+        return rule
+    found = entitlements(db)
+    if found.flag("deposits"):
+        return rule
+    return "choice" if found.flag("online_payments") else "in_person"
+
+
+def rule_for(
+    account: str | None, rule: str, pct: int | None, amount_minor: int, currency: str, source: str
+) -> bookings.PaymentStep | None:
+    """A service's payment step, or None (no step, fail open): offer()'s conditions (account is
+    available()'s answer, so the page reads it once for every service) and a rule paid online. One
+    function for the booking page and the booking create; a resume reads the booking's snapshot."""
+    if account is None or rule not in bookings.KINDS or not meets_minimum(amount_minor, currency):
+        return None
+    return bookings.PaymentStep(account, rule, due(rule, pct, amount_minor, currency), source)
 
 
 def refresh_account(tenant_id: object) -> None:
@@ -208,7 +258,12 @@ Owner = Annotated[Seen, Depends(_owner)]
 
 def _limited(seen: Seen, kind: Literal["read", "write"]) -> bool:
     # Separate budgets: a member polling the read cannot push the owner's POSTs into 429.
-    return limits.hit({f"payments:{kind}:{seen.tenant_id}": STRIPE_LIMIT}, STRIPE_WINDOW)
+    try:
+        return limits.hit({f"payments:{kind}:{seen.tenant_id}": STRIPE_LIMIT}, STRIPE_WINDOW)
+    except limits.AtCap:
+        # The caller's address has all its limiter calls in flight (ZIF-264): limited like any
+        # other, so the read still answers from the row and never 429s.
+        return True
 
 
 @router.get(
@@ -243,11 +298,17 @@ def read_account(seen: AnyMember, response: Response) -> PaymentAccountOut:
                                 {"account": seen.account},
                             )
             state = "ready" if enabled else "onboarding"
+        with tenant_context(seen.tenant_id) as db:
+            plan = entitlements(db)
         return PaymentAccountOut(
             state=state,
-            country_supported=seen.country not in UNSUPPORTED_COUNTRIES,
+            country_supported=bool(STRIPE_CURRENCIES.get(seen.country)),
+            currency_supported=seen.currency in STRIPE_CURRENCIES.get(seen.country, frozenset()),
             min_amount_minor=MIN_CHARGE.get(seen.currency),
             currency=seen.currency,
+            country=seen.country,
+            platform_fee_direct=plan.count("platform_fee_direct"),
+            platform_fee_marketplace=plan.count("platform_fee_marketplace"),
         )
 
 
@@ -261,16 +322,23 @@ def connect(body: ConnectIn, seen: Owner, request: Request, response: Response) 
         response.headers["Cache-Control"] = "no-store"
         if not StripeSettings().configured():
             raise _unavailable()
-        if seen.country in UNSUPPORTED_COUNTRIES:
+        settles = STRIPE_CURRENCIES.get(seen.country, frozenset())
+        if not settles:
             raise ApiError(409, "payments_unavailable_country")
+        # ZIF-102: never create an account in a currency its country does not settle; it would then
+        # hold the business's currency for good (0062). An account already held is still onboarded.
+        if seen.account is None and seen.currency not in settles:
+            raise ApiError(409, "payments_unavailable_currency")
         if _limited(seen, "write"):
             raise ApiError(429, "rate_limited")
         gateway = stripe_gateway.gateway
         account = seen.account
         try:
             if account is None:
+                # The currency is in the key (ZIF-102): a double click gets the same account, and a
+                # retry after a currency change gets a new one in the new currency.
                 made = gateway.create_account(
-                    key=f"account:{seen.tenant_id}",
+                    key=f"account:{seen.tenant_id}:{seen.currency}",
                     tenant_id=str(seen.tenant_id),
                     country=seen.country,
                     currency=seen.currency,
@@ -280,29 +348,55 @@ def connect(body: ConnectIn, seen: Owner, request: Request, response: Response) 
                 )
                 account = made.id
                 # The row is written before anything else can fail, so Stripe's events for the
-                # account always find their business. A double click returns the same account
-                # through the idempotency key, so a conflict here is the same account twice.
-                with tenant_context(seen.tenant_id) as db:
-                    created = (
-                        db.execute(
-                            text(
-                                "INSERT INTO payment_accounts "
-                                "(tenant_id, stripe_account_id, fee_mode) "
-                                "VALUES (current_setting('app.tenant_id')::uuid, :account, :mode) "
-                                "ON CONFLICT (tenant_id) DO NOTHING RETURNING 1"
-                            ),
-                            {"account": account, "mode": NEW_ACCOUNT_FEE_MODE},
-                        ).first()
-                        is not None
-                    )
-                    if created:
-                        auth.record(
-                            db,
-                            request,
-                            "payment_account_created",
-                            actor_user_id=seen.user_id,
-                            target=f"payment_account:{account}",
+                # account always find their business. With the currency the account was made in:
+                # the foreign key to tenants (0062) refuses it if the business's currency changed
+                # while Stripe was called. A conflict means another request stored the business's
+                # account first: the same one for a double click (one idempotency key), another
+                # for a stale connect or a click split across releases, so the stored one is read
+                # back and onboarded, never the one made here.
+                try:
+                    with tenant_context(seen.tenant_id) as db:
+                        created = (
+                            db.execute(
+                                text(
+                                    "INSERT INTO payment_accounts "
+                                    "(tenant_id, stripe_account_id, fee_mode, currency) "
+                                    "VALUES (current_setting('app.tenant_id')::uuid, :account, "
+                                    ":mode, :currency) "
+                                    "ON CONFLICT (tenant_id) DO NOTHING RETURNING 1"
+                                ),
+                                {
+                                    "account": account,
+                                    "mode": NEW_ACCOUNT_FEE_MODE,
+                                    "currency": seen.currency,
+                                },
+                            ).first()
+                            is not None
                         )
+                        if created:
+                            auth.record(
+                                db,
+                                request,
+                                "payment_account_created",
+                                actor_user_id=seen.user_id,
+                                target=f"payment_account:{account}",
+                            )
+                        else:
+                            made_here = account
+                            account = db.execute(ACCOUNT).one().stripe_account_id
+                            if account != made_here:
+                                logger.info(
+                                    "payment account already held",
+                                    extra={"account": account, "unused": made_here},
+                                )
+                except IntegrityError as error:
+                    if (
+                        isinstance(error.orig, ForeignKeyViolation)
+                        and error.orig.diag.constraint_name == ACCOUNT_CURRENCY
+                    ):
+                        logger.info("payment account currency changed", extra={"account": account})
+                        raise ApiError(409, "currency_changed") from None
+                    raise
                 if created:
                     logger.info("payment account created", extra={"account": account})
             app_url = MailSettings().app_url.rstrip("/")
@@ -312,8 +406,8 @@ def connect(body: ConnectIn, seen: Owner, request: Request, response: Response) 
                 logger.warning("apple pay domain not registered", extra={"account": account})
             url = gateway.onboarding_link(
                 account,
-                f"{app_url}/{body.locale}/settings?stripe=return",
-                f"{app_url}/{body.locale}/settings?stripe=refresh",
+                f"{app_url}/{body.locale}/settings?tab=payments&stripe=return",
+                f"{app_url}/{body.locale}/settings?tab=payments&stripe=refresh",
             )
         except stripe_gateway.Failed:
             raise _unavailable() from None
@@ -431,9 +525,8 @@ SELECT current_setting('app.tenant_id')::uuid, :booking_id, :kind, :intent_id, :
 FROM payment_accounts
 RETURNING 1
 """)
-POLICY = text("""
-SELECT fee_mode, application_fee_bp, application_fee_fixed_minor FROM payment_accounts
-""")
+# ZIF-80: the fee itself comes from the plan; payment_accounts' fee columns are no longer read.
+POLICY = text("SELECT fee_mode FROM payment_accounts")
 # D2: money still owed an answer, re-armed every hour whatever happened to earlier jobs.
 UNSETTLED = text(f"""
 SELECT DISTINCT b.id, b.status FROM booking_payments p
@@ -457,6 +550,13 @@ SELECT p.id, p.intent_id, p.kind, p.status, p.booking_id, p.amount_minor, p.curr
         ORDER BY e.id DESC LIMIT 1) AS client_pct,
        EXISTS (SELECT 1 FROM booking_events e
                WHERE e.booking_id = p.booking_id AND e.event = 'paid') AS was_booked,
+       EXISTS (SELECT 1 FROM booking_events e
+               WHERE e.tenant_id = p.tenant_id AND e.booking_id = p.booking_id
+                 AND e.details ->> 'reason' = 'erasure_reapplied') AS reapplied,
+       (SELECT CAST(e.details ->> 'erased_at' AS timestamptz) FROM booking_events e
+        WHERE e.tenant_id = p.tenant_id AND e.booking_id = p.booking_id
+          AND e.details ->> 'reason' = 'erasure_reapplied'
+        ORDER BY e.id DESC LIMIT 1) AS reapplied_at,
        (SELECT stripe_account_id FROM payment_accounts) AS account
 FROM booking_payments p
 JOIN bookings b ON b.tenant_id = p.tenant_id AND b.id = p.booking_id
@@ -487,7 +587,7 @@ SELECT current_setting('app.tenant_id')::uuid, :booking_id, 'refund_failed',
 WHERE NOT EXISTS (SELECT 1 FROM booking_events
                   WHERE booking_id = :booking_id AND event = 'refund_failed'
                     AND details ->> 'refund' = :refund_id)
-RETURNING 1
+RETURNING id
 """)
 SET_REFUND_ID = text("""
 UPDATE booking_payments SET refund_id = coalesce(refund_id, :refund_id) WHERE intent_id = :intent
@@ -519,11 +619,10 @@ def _landed(state: stripe_gateway.IntentState, kind: str) -> bool:
     return state.status == ("requires_capture" if held else "succeeded")
 
 
-def application_fee(mode: str, bp: int, fixed: int, amount_minor: int) -> int:
-    """D6: ziftbook's fee on one payment. Only mode 2 has one; never more than the payment."""
-    if mode != "business_pays_plus_fee":
-        return 0
-    return min(amount_minor, round(amount_minor * bp / 10000) + fixed)
+def application_fee(bp: int, amount_minor: int) -> int:
+    """ZIF-80: ziftbook's fee on a payment, the plan's basis points rounded half up (integers only);
+    never more than the payment."""
+    return min(amount_minor, (amount_minor * bp + 5000) // 10000)
 
 
 def refund_due(amount_minor: int, pct: int, ending: str, fee: int | None) -> int | None:
@@ -537,17 +636,29 @@ def refund_due(amount_minor: int, pct: int, ending: str, fee: int | None) -> int
 
 
 def _create(
-    kind: str, account: str, tenant_id: UUID, booking_id: UUID, amount: int, currency: str, n: int
+    kind: str,
+    account: str,
+    tenant_id: UUID,
+    booking_id: UUID,
+    amount: int,
+    currency: str,
+    n: int,
+    source: str,
 ) -> tuple[stripe_gateway.Intent, int, str]:
     """The intent for a check or a payment, with the fee policy it was made under: the application
-    fee and the account's fee mode, read once for both the intent and its row."""
+    fee (ZIF-80: the plan's fee for the booking's source) and the account's fee mode, read once for
+    both the intent and its row."""
     gateway = stripe_gateway.gateway
     # The kind is part of the key: Stripe refuses a key reused with other parameters, so a retry
     # after the other kind's create timed out must not meet it.
     key = f"pi:{booking_id}:{n}:{kind}"
     with tenant_context(tenant_id) as db:  # closed before Stripe is called
         policy = db.execute(POLICY).first()
+        plan = entitlements(db)
     mode = "business_pays" if policy is None else policy.fee_mode  # no account: the insert refuses
+    bp = plan.count(
+        "platform_fee_marketplace" if source == "marketplace" else "platform_fee_direct"
+    )
     if kind == "check":
         made = gateway.create_check(
             account,
@@ -559,11 +670,7 @@ def _create(
             idempotency_key=key,
         )
         return made, 0, mode
-    fee = 0
-    if policy is not None:
-        fee = application_fee(
-            mode, policy.application_fee_bp, policy.application_fee_fixed_minor, amount
-        )
+    fee = application_fee(bp, amount)
     made = gateway.create_payment(
         account,
         tenant_id=str(tenant_id),
@@ -596,23 +703,27 @@ def _started(
 
 def start(
     tenant_id: UUID,
-    account: str,
+    step: bookings.PaymentStep,
     booking: bookings.BookingOut,
     expires_at: datetime,
     kind: str,
 ) -> bookings.PaymentStart:
     """The rest of a create that placed an awaiting_payment booking: the intent at Stripe (no lock,
-    no transaction), then its row. If either fails the checkout hold is given back at once."""
+    no transaction), then its row. If either fails the checkout hold is given back at once.
+
+    The amount is the step's due_minor for either kind: a check is offered only under `choice`,
+    whose due is the full price (fk_booking_payments_booking_due holds the row to it)."""
     with logs.bound(tenant_id=str(tenant_id)):
         try:
             made, fee, mode = _create(
                 kind,
-                account,
+                step.account,
                 tenant_id,
                 booking.id,
-                booking.price.amount_minor,
+                step.due_minor,
                 booking.price.currency,
                 1,
+                step.source,
             )
         except stripe_gateway.Failed as failure:
             logger.warning(
@@ -627,7 +738,7 @@ def start(
             _give_back(tenant_id, booking.id)
             raise _unavailable() from None
         try:
-            _insert(tenant_id, booking, made.id, kind, fee, mode)
+            _insert(tenant_id, booking, step.due_minor, made.id, kind, fee, mode)
         except DBAPIError, PoolTimeoutError, LookupError:
             # A lock timeout, a lost connection, no pooled connection free in time (ZB-16: the
             # pool's TimeoutError is no DBAPIError), a missing account. The intent never reached a
@@ -638,7 +749,13 @@ def start(
 
 
 def _insert(
-    tenant_id: UUID, booking: bookings.BookingOut, intent_id: str, kind: str, fee: int, mode: str
+    tenant_id: UUID,
+    booking: bookings.BookingOut,
+    amount: int,
+    intent_id: str,
+    kind: str,
+    fee: int,
+    mode: str,
 ) -> None:
     with tenant_context(tenant_id) as db:
         db.execute(bookings.LOCK, {"key": bookings.LOCK_KEY})
@@ -648,7 +765,7 @@ def _insert(
                 "booking_id": booking.id,
                 "kind": kind,
                 "intent_id": intent_id,
-                "amount_minor": booking.price.amount_minor,
+                "amount_minor": amount,
                 "currency": booking.price.currency,
                 "fee": fee,
                 "fee_mode": mode,
@@ -733,6 +850,11 @@ def _live(
 ) -> Row[Any] | None:
     """The payment landed: a booking whose checkout is still live becomes a request (or confirmed),
     is recorded and announced now, not at placement. None when the hold ran out first."""
+    if business_settings.suspended(db):
+        # ZIF-73. A client may confirm with Stripe directly after the suspension: book nothing, and
+        # end the hold so the "hold ran out" handling (settle's refund, the release) applies.
+        db.execute(bookings.EXPIRE_ONE, {"id": booking_id})
+        return None
     booked = db.execute(
         bookings.PAID,
         {"id": booking_id, "pending_ttl_hours": business_settings.read(db).pending_ttl_hours},
@@ -829,6 +951,26 @@ def enqueue_unsettled(db: Session, tenant_id: UUID) -> None:
         )
 
 
+# ZIF-58. The bookings an erasure just ended that still hold money, in the business named.
+UNSETTLED_OF = text("""
+SELECT DISTINCT booking_id FROM booking_payments
+WHERE tenant_id = :tenant_id AND booking_id = ANY(CAST(:ids AS uuid[])) AND settled_at IS NULL
+""")
+
+
+def settle_ended(db: Session, tenant_id: UUID, booking_ids: list[UUID]) -> None:
+    """A settle job for each booking an erasure ended that holds money, in the erasure's
+    transaction: settle refunds, releases or cancels it, at most once (_refund)."""
+    for booking_id in db.scalars(UNSETTLED_OF, {"tenant_id": tenant_id, "ids": booking_ids}):
+        jobs.enqueue(
+            db,
+            "payment.settle",
+            f"payment.settle:{tenant_id}:{booking_id}:erased",
+            {"booking_id": str(booking_id)},
+            tenant_id=tenant_id,
+        )
+
+
 def settle(job: Job) -> None:
     """Cancel what nobody will finish, release what was only checked, and send back what an ended
     booking owes. Repeatable: every write is qualified, so a second run finds nothing to do. A late
@@ -890,16 +1032,32 @@ def _refund(tenant_id: UUID, row: Row[Any]) -> None:
         raise RuntimeError("the card fee is not reported yet")
     refund_id = None
     refused: stripe_gateway.Failed | None = None
-    if due > state.amount_refunded:
+    # ZIF-58. A booking a re-applied erasure ended (after a restore), charged before that erasure,
+    # is never paid more than Stripe shows already: the restore may have lost how it really ended
+    # (the client's own cancellation, with less back, or none) as well as the first erasure's
+    # refund, and the two look the same from here. The shortfall is flagged for the business to
+    # resolve in Stripe, and told to the operator; nothing is mailed. A charge made after the
+    # erasure (a checkout the reapply expired, completed at the bank anyway) is nothing a restore
+    # lost: it is owed in full, as any late payment. Fail closed: the reason alone holds it, and
+    # only a known erasure time and a known, later charge time let it go.
+    held = (
+        row.reapplied
+        and due > state.amount_refunded
+        and (
+            row.reapplied_at is None
+            or state.charged_at is None
+            or state.charged_at < row.reapplied_at
+        )
+    )
+    if due > state.amount_refunded and not held:
         try:
             refund_id = gateway.refund(
                 row.account,
                 row.intent_id,
                 due - state.amount_refunded,
-                # D6 mode 2: ziftbook's fee goes back to the business when it (or we) ended it.
-                refund_application_fee=(
-                    row.ending != "cancelled_by_client" if row.application_fee_minor > 0 else None
-                ),
+                # ZIF-80: ziftbook's fee goes back with the money, in proportion (Stripe's rule for
+                # a direct charge), however the booking ended: no fee on money the business returns.
+                refund_application_fee=True if row.application_fee_minor > 0 else None,
                 # One key per payment, never per amount: two overlapping runs that read different
                 # amounts would both be paid. The cost: a hand refund after an attempt Stripe kept
                 # under the key makes the retry an idempotency error, flagged for the business.
@@ -921,20 +1079,25 @@ def _refund(tenant_id: UUID, row: Row[Any]) -> None:
             return
         if row.booking_status == "awaiting_payment":  # a hold that ran out, not yet swept
             db.execute(bookings.EXPIRE_ONE, {"id": row.booking_id})
-        if refused is not None:  # nothing went back: no "refunded" event, no "in full" mail
+        if held:
+            db.execute(
+                SET_REFUND_FLAG, {"intent": row.intent_id, "refunded": state.amount_refunded}
+            )
+        elif refused is not None:  # nothing went back: no "refunded" event, no "in full" mail
             owed = due - state.amount_refunded
             db.execute(
                 SET_REFUND_FLAG,
                 {"intent": row.intent_id, "refunded": state.amount_refunded},
             )
-            db.execute(
+            told = db.execute(
                 TELL_REFUND_FAILED,
                 {
                     "booking_id": row.booking_id,
                     "refund_id": None,
                     "details": json.dumps({"amount_minor": owed, "refund": None}),
                 },
-            )
+            ).scalar_one()
+            _mail_refund_failed(db, tenant_id, row.booking_id, told)
             count_after_commit(
                 db,
                 tracing.PAYMENT_OUTCOMES,
@@ -956,6 +1119,16 @@ def _refund(tenant_id: UUID, row: Row[Any]) -> None:
                 tracing.PAYMENT_OUTCOMES,
                 {"payment.kind": row.kind, "payment.outcome": "refunded"},
             )
+    if held:
+        logger.error(
+            "refund held after a reapply",
+            extra={
+                "intent": row.intent_id,
+                "booking_id": str(row.booking_id),
+                "amount_minor": due - state.amount_refunded,
+            },
+        )
+        return
     if refused is not None:
         logger.error(
             "refund refused",
@@ -1009,6 +1182,7 @@ def refund_changed(tenant_id: UUID, refund_id: str) -> None:
             ).first()
             db.execute(SET_REFUND_ID, params)
             if told is not None:
+                _mail_refund_failed(db, tenant_id, payment.booking_id, told.id)
                 count_after_commit(
                     db,
                     tracing.PAYMENT_OUTCOMES,
@@ -1017,6 +1191,22 @@ def refund_changed(tenant_id: UUID, refund_id: str) -> None:
         db.execute(SET_REFUND_FLAG, {**params, "refunded": refunded.amount_refunded})
     if told is not None:
         logger.error("refund failed", extra={"intent": refund.payment_intent, "refund": refund_id})
+
+
+def _mail_refund_failed(db: Session, tenant_id: UUID, booking_id: UUID, event_id: UUID) -> None:
+    """Enqueue the client's email about the failure just told (once: keyed on its event), when the
+    client was erased; the team sees the flag in the console either way."""
+    # ZIF-58: an erased client has no one else to hear it from (mail.HOLD_TEMPLATES).
+    if db.scalar(bookings.ERASED_CLIENT, {"id": booking_id}):
+        bookings.email(
+            db,
+            tenant_id,
+            booking_id,
+            "booking_refund_failed",
+            key_suffix=f":{event_id}",
+            extra={"event_id": str(event_id)},
+            merchant=False,
+        )
 
 
 def _write(tenant_id: UUID, statement: Any, row: Row[Any], action: str) -> None:
@@ -1038,6 +1228,10 @@ class SyncPayment(BaseModel):
 
 class SyncOut(bookings.BookingCore):
     payment: SyncPayment
+    # ZIF-62. The booking's snapshot, named as on the booking page's services: the page shows
+    # these, never the service's rule now, which the owner may have changed during the hold.
+    payment_rule: Literal["choice", "deposit", "prepaid"] | None
+    payment_due: Price | None
 
 
 class ResumeIn(BaseModel):
@@ -1052,8 +1246,9 @@ SELECT b.id,
             ELSE b.status END AS status,
        b.starts_at, b.ends_at, b.duration_minutes, b.service_name,
        b.price_amount_minor, b.price_currency, b.worker_id, b.worker_display_name,
-       b.cancellation_policy_text, b.expires_at, b.checkout_hash,
-       (b.status = 'awaiting_payment' AND b.expires_at > now()) AS live
+       b.cancellation_policy_text, b.expires_at, b.checkout_hash, b.payment_rule,
+       b.payment_due_minor, (b.status = 'awaiting_payment' AND b.expires_at > now()) AS live,
+       b.source
 FROM bookings b WHERE b.id = :id AND b.source = 'booking_page'
 """)
 LIVE_BOOKING = text("""
@@ -1122,6 +1317,10 @@ def _out(booking: Row[Any], payment: SyncPayment) -> SyncOut:
         worker_display_name=booking.worker_display_name,
         cancellation_policy_text=booking.cancellation_policy_text,
         payment=payment,
+        payment_rule=booking.payment_rule,
+        payment_due=None
+        if booking.payment_due_minor is None
+        else Price(amount_minor=booking.payment_due_minor, currency=booking.price_currency),
     )
 
 
@@ -1176,10 +1375,17 @@ def resume(
         booking, payment = _checkout(tenant_id, booking_id, request)
         if booking is None or payment is None:
             raise ApiError(404, "not_found")
+        with tenant_context(tenant_id) as db:
+            if business_settings.suspended(db):  # ZIF-73: the page is offline, so no new intent
+                raise ApiError(404, "not_found")
         if payment.status in ("checked", "paid"):  # the webhook got there first
             raise ApiError(409, "payment_settled")
         if not booking.live:
             raise ApiError(404, "not_found")
+        # ZIF-62: the kinds of the rule the booking was placed under, never the service's rule now
+        # (every booking with a payment has one: 0102).
+        if body.kind not in bookings.KINDS.get(booking.payment_rule, ()):
+            raise ApiError(422, "payment_not_offered")
         switching = body.kind != payment.kind
         if switching and not _offered(tenant_id, booking):
             raise ApiError(422, "payment_not_offered")
@@ -1212,9 +1418,10 @@ def resume(
                 payment.account,
                 tenant_id,
                 booking_id,
-                booking.price_amount_minor,
+                booking.payment_due_minor,  # as start()'s: a check's is the full price
                 booking.price_currency,
                 payment.n + 1,
+                booking.source,
             )
         except stripe_gateway.Failed:
             raise _unavailable() from None
@@ -1232,7 +1439,7 @@ def resume(
                             "booking_id": booking_id,
                             "kind": body.kind,
                             "intent_id": made.id,
-                            "amount_minor": booking.price_amount_minor,
+                            "amount_minor": booking.payment_due_minor,
                             "currency": booking.price_currency,
                             "fee": fee,
                             "fee_mode": mode,
@@ -1273,10 +1480,13 @@ def resume(
 
 
 def _offered(tenant_id: UUID, booking: Row[Any]) -> bool:
-    """The business still takes the payment step for this booking's price."""
+    """The business still takes the payment step for this booking's price, whatever its plan now
+    (ZIF-78 R31: money in motion)."""
     with tenant_context(tenant_id) as db:
         settings = business_settings.read(db)
-        return offer(db, settings, booking.price_amount_minor, booking.price_currency) is not None
+        return takes_payments(db, settings) is not None and meets_minimum(
+            booking.price_amount_minor, booking.price_currency
+        )
 
 
 def _orphan(account: str, intent_id: str) -> None:

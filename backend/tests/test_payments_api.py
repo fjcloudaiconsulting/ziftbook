@@ -9,7 +9,8 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine, text
 
-from app import payments
+from app import limits, payments
+from app.errors import ApiError
 from app.main import create_app
 from tests.conftest import (
     People,
@@ -60,7 +61,16 @@ def test_the_account_state_walks_off_none_onboarding_ready(
     none = worker.get("/api/payments/account")
     assert (none.status_code, none.json()) == (
         200,
-        {"state": "none", "country_supported": True, "min_amount_minor": 50, "currency": "EUR"},
+        {
+            "state": "none",
+            "country_supported": True,
+            "currency_supported": True,
+            "min_amount_minor": 50,
+            "currency": "EUR",
+            "country": "NL",
+            "platform_fee_direct": 0,
+            "platform_fee_marketplace": 0,
+        },
     )
     assert none.headers["Cache-Control"] == "no-store"
 
@@ -82,8 +92,9 @@ def test_the_links_and_the_audit_event(
     )
     (acct,) = (a for (a, *_) in rows(migrate_engine, people.a))
     link = [p for op, p in fake_stripe.calls if op == "onboarding_link"][0]
-    assert link["return_url"] == "http://localhost:3000/nl/settings?stripe=return"
-    assert link["refresh_url"] == "http://localhost:3000/nl/settings?stripe=refresh"
+    # ZIF-161: the owner comes back to the settings page's payments tab.
+    assert link["return_url"] == "http://localhost:3000/nl/settings?tab=payments&stripe=return"
+    assert link["refresh_url"] == "http://localhost:3000/nl/settings?tab=payments&stripe=refresh"
     created = [e for e in events(migrate_engine, tenant_id=people.a) if "payment" in e["action"]]
     assert [(e["action"], e["target"]) for e in created] == [
         ("payment_account_created", f"payment_account:{acct}")
@@ -169,7 +180,9 @@ def test_connecting_twice_keeps_one_account(
     domains = [(p["account"], p["host"]) for op, p in fake_stripe.calls if op == "register_domain"]
     assert domains and all(d == (acct, "localhost") for d in domains)
     keys = [p["key"] for op, p in fake_stripe.calls if op == "create_account"]
-    assert set(keys) == {f"account:{people.a}"}
+    # ZIF-102: the currency is part of the key, so a retry after a currency change gets an account
+    # in the new one (tests/test_business_currency.py).
+    assert set(keys) == {f"account:{people.a}:EUR"}
 
 
 KEYS = ["ZIF_STRIPE_SECRET_KEY", "ZIF_STRIPE_WEBHOOK_SECRET", "ZIF_STRIPE_PUBLISHABLE_KEY"]
@@ -333,6 +346,37 @@ def test_reads_stop_calling_stripe_past_the_limit(
 
     assert {(r.status_code, r.json()["state"]) for r in states} == {(200, "onboarding")}
     assert fake_stripe.count("retrieve_account") == payments.STRIPE_LIMIT
+
+
+# ZIF-264. fence. Kills: the per-address cap on limiter calls turning the read into a 429.
+def test_a_read_with_the_address_at_its_cap_answers_from_the_row(
+    people: People, owner: TestClient, fake_stripe: FakeGateway, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    connect(fake_stripe, people.a)
+    monkeypatch.setattr(limits, "MAX_IN_FLIGHT", 0)  # every limiter call finds its address full
+
+    response = owner.get("/api/payments/account")
+
+    assert (response.status_code, response.json()["state"]) == (200, "onboarding")
+    assert fake_stripe.count("retrieve_account") == 0
+    with_cap_full = owner.post("/api/payments/dashboard", headers=JSON)
+    assert (with_cap_full.status_code, with_cap_full.json()) == (429, {"code": "rate_limited"})
+
+
+# ZIF-264 review. fence. Kills: the read taking any refusal from the limiter for its cap.
+def test_only_the_cap_counts_as_limited_on_the_read(
+    people: People, owner: TestClient, fake_stripe: FakeGateway, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    connect(fake_stripe, people.a)
+
+    def other_refusal(*args: object, **kwargs: object) -> bool:
+        raise ApiError(503, "busy")
+
+    monkeypatch.setattr(limits, "hit", other_refusal)
+
+    response = owner.get("/api/payments/account")
+
+    assert (response.status_code, response.json()) == (503, {"code": "busy"})
 
 
 # ZIF-158 F23. fence. Kills: unlimited Stripe-calling POSTs.

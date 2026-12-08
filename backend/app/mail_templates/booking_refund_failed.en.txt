@@ -1,0 +1,12 @@
+Your refund could not be completed
+# Your refund could not be completed
+
+We're sorry: the refund of $amount from $business for this booking could not be completed.
+
+| $service
+| $date at $time ($zone)
+| $with
+
+Please contact $business to get your money back.
+
+$contact

@@ -2,6 +2,8 @@
 // business's own language, comparing two sessions before a write, and measuring the sticky bars.
 // Kept free of React so node --test can run it directly.
 
+import { type FeatureAccess, hasFeature } from "./billing.ts";
+
 export type Role = "owner" | "worker";
 
 export const SECTIONS = ["today", "calendar", "services", "team", "my-hours", "clients", "opening-hours", "settings"] as const;
@@ -48,16 +50,16 @@ export function allowed(role: Role, pathname: string): boolean {
 
 /** Whether a role may PUT a member's working hours, mirroring the server's own rule
  * (`schedule.py:152`): an owner changes anyone's; a worker only their own, and only while the
- * business allows it. The UI reads this to decide editable vs read-only; the API enforces it. */
-export function canEditHours(role: Role, isSelf: boolean, workersEditOwnHours: boolean): boolean {
-  return role === "owner" || (isSelf && workersEditOwnHours);
+ * business and plan allow it. The UI reads this to decide editable vs read-only; the API enforces it. */
+export function canEditHours(role: Role, isSelf: boolean, workersEditOwnHours: boolean, entitlements: FeatureAccess): boolean {
+  return role === "owner" || (isSelf && workersEditOwnHours && hasFeature(entitlements, "worker_permissions"));
 }
 
 /** Whether a role may accept or decline its pending requests, mirroring the API's transition
- * (`bookings.py`, ZIF-143): an owner always; a worker their own, only while the business allows it.
+ * (`bookings.py`, ZIF-143): an owner always; a worker their own, only while the business and plan allow it.
  * Off, a worker still sees their requests, read only. */
-export function canAnswerRequests(role: Role, workersAnswerRequests: boolean): boolean {
-  return role === "owner" || workersAnswerRequests;
+export function canAnswerRequests(role: Role, workersAnswerRequests: boolean, entitlements: FeatureAccess): boolean {
+  return role === "owner" || (workersAnswerRequests && hasFeature(entitlements, "worker_permissions"));
 }
 
 /** Whether the person still has to give their own name: the API refuses everything else with
@@ -178,4 +180,20 @@ export function writeOutcome<T>(result: GuardedWriteResult<T>): SendOutcome<T> {
   if (result.kind === "signedOut") return { status: 401 };
   if (result.kind === "mismatch") return { status: 0 };
   return { status: result.outcome.status === 200 ? 0 : result.outcome.status };
+}
+
+/** The client a booking names (ZIF-58): an erased client has no name (`client_name` is "" exactly
+ * when `client_erased`), so it reads as `erased`, the localized label, never as a blank. */
+export function clientLabel(booking: { client_name: string; client_erased: boolean }, erased: string): string {
+  return booking.client_erased ? erased : booking.client_name;
+}
+
+/** The tab index a key moves to in a tablist of `count` (ARIA APG tabs pattern: Left/Right wrap,
+ * Home/End jump), or null for any other key. */
+export function tabKeyTarget(key: string, index: number, count: number): number | null {
+  if (key === "ArrowRight") return (index + 1) % count;
+  if (key === "ArrowLeft") return (index - 1 + count) % count;
+  if (key === "Home") return 0;
+  if (key === "End") return count - 1;
+  return null;
 }

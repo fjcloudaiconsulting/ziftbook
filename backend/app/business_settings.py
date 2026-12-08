@@ -15,11 +15,10 @@ from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Fie
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from app import auth, passwords
+from app import auth, contact_email, entitlements, passwords
 from app.auth import CurrentOwner, CurrentSession
 from app.errors import Error
-
-Locale = Literal["en", "nl", "pt"]
+from app.locales import Locale as Locale  # re-exported: most modules import it from here
 
 # The tzdata package's own list: zoneinfo.available_timezones() also adds the system's files, so the
 # accepted names would differ between machines.
@@ -137,9 +136,13 @@ class BusinessSettings(BaseModel):
     # owner's login.
     # Public by design (every member reads it, and the booking page will show it), so a private
     # address does not belong here; it is kept in the settings audit log.
-    # shortcut: the address is not confirmed, so an owner can point client replies at any inbox; add
-    # a confirm link if one is ever abused.
-    contact_email: Annotated[passwords.Email, AfterValidator(header_address)] | None = None
+    # ZIF-232: only ever a confirmed address, the database refuses any other (0087). A PUT goes
+    # through app/contact_email.py, never save().
+    contact_email: Annotated[passwords.Email, AfterValidator(header_address)] | None = Field(
+        None,
+        description="The confirmed address clients see. A new address sent here waits for its"
+        " inbox to confirm it and reads back only once it is confirmed; null removes it.",
+    )
 
 
 def read(db: Session) -> BusinessSettings:
@@ -151,6 +154,37 @@ def read(db: Session) -> BusinessSettings:
     saved = db.execute(text("SELECT key, value FROM settings"))
     return BusinessSettings.model_validate(
         {key: value for key, value in saved if key in BusinessSettings.model_fields}
+    )
+
+
+# ZIF-78: the settings a plan's flag must allow. Off in the plan, the setting is off in effect
+# (effective()) and a PUT may not turn it on; the stored value is kept, so an upgrade restores it.
+GATED = {
+    "payment_check": "online_payments",  # read through app/payments.py available()
+    "workers_edit_own_hours": "worker_permissions",
+    "workers_answer_requests": "worker_permissions",
+}
+
+
+def effective(db: Session, settings: BusinessSettings) -> BusinessSettings:
+    """settings, with the worker permissions off while the plan has no worker_permissions."""
+    if entitlements.entitlements(db).flag("worker_permissions"):
+        return settings
+    return settings.model_copy(
+        update={"workers_edit_own_hours": False, "workers_answer_requests": False}
+    )
+
+
+def suspended(db: Session) -> bool:
+    """Whether the transaction's business is suspended (ZIF-73): its public side answers like an
+    unpublished page."""
+    return bool(
+        db.scalar(
+            text(
+                "SELECT suspended_at IS NOT NULL FROM tenants"
+                " WHERE id = current_setting('app.tenant_id')::uuid"
+            )
+        )
     )
 
 
@@ -172,12 +206,18 @@ router = APIRouter(prefix="/api", tags=["settings"])
 
 @router.get("/settings", name="read", responses={401: {"model": Error}})
 def read_settings(current: CurrentSession, response: Response) -> BusinessSettings:
+    """The stored settings to the owner, who edits them; to a worker, what they may do now
+    (effective): a plan without worker_permissions offers nothing the API would refuse."""
     response.headers["Cache-Control"] = "no-store"
-    return read(current.db)
+    stored = read(current.db)
+    # members.is_owner, inline: members imports accounts, which imports this module.
+    return stored if current.role == "owner" else effective(current.db, stored)
 
 
 @router.put(
-    "/settings", name="update", responses={s: {"model": Error} for s in (401, 403, 415, 422)}
+    "/settings",
+    name="update",
+    responses={s: {"model": Error} for s in (401, 402, 403, 415, 422, 429, 503)},
 )
 def update_settings(
     changes: BusinessSettings,
@@ -185,10 +225,26 @@ def update_settings(
     request: Request,
     response: Response,
 ) -> BusinessSettings:
-    """Save the keys sent; keys left out keep their value. Every change goes in the audit log."""
+    """Save the keys sent; keys left out keep their value. Every change goes in the audit log.
+
+    A new contact_email is mailed a link that confirms it; 429 when that address or this business
+    has had too many links, and then nothing in the request is saved."""
     defaults = BusinessSettings()
+    sent = changes.model_dump(exclude_unset=True)
+    # ZIF-78: turning on a setting the plan doesn't allow is 402, before anything is saved or a
+    # link sent. Re-sending one already on, or turning it off, is fine.
+    # Unlocked: a concurrent PUT turning the key on can only do so through this same gate, and the
+    # effective read at use time applies the plan whatever is stored.
+    stored = read(current.db)
+    for key, feature in GATED.items():
+        if sent.get(key) is True and not getattr(stored, key):
+            entitlements.require(current.db, feature)
+    # First: it counts a link in a transaction of its own, which must come before this one holds
+    # any row lock (ZIF-232).
+    if "contact_email" in sent:
+        contact_email.change(current, request, sent.pop("contact_email"))
     # Field order, not the set of sent keys: two saves must lock rows in the same order.
-    for key, value in changes.model_dump(exclude_unset=True).items():
+    for key, value in sent.items():
         replaced = save(current.db, key, value)
         old = getattr(defaults, key) if replaced is None else replaced
         if old != value:

@@ -5,6 +5,7 @@ import { type ReactNode, type Ref, useEffect, useId, useRef, useState, useSyncEx
 
 import type { Error as ApiError, InTheWay } from "@/api-client";
 import { clock, RESEND_AFTER_MS, secondsLeft, takeToken } from "@/lib/account";
+import { clientLabel } from "@/lib/console";
 import { linkStore, type OpenedLink } from "@/lib/link";
 
 import { Header } from "./header";
@@ -13,8 +14,9 @@ import styles from "./ui.module.css";
 /** What an API call came back with: status 0 means the request never got an answer.
  * `weekday`: only `outside_opening_hours` carries it (`errors.py`), so the working-hours
  * screen can name the day the server refused. `bookings` and `total`: only `overlaps_bookings`
- * (ZIF-130), the appointments a time-off block would cover. */
-export type Outcome<T> = { status: number; code?: string; weekday?: number; bookings?: InTheWay[]; total?: number; data?: T };
+ * (ZIF-130), the appointments a time-off block would cover. `key`: only `invalid_values` (ZIF-78), the feature refused.
+ * `feature`: only `plan_limit` (ZIF-78), the feature the plan lacks. */
+export type Outcome<T> = { status: number; code?: string; weekday?: number; bookings?: InTheWay[]; total?: number; key?: string; feature?: string; data?: T };
 
 // The API only accepts JSON writes (its CSRF defence), and the client drops Content-Type from a
 // request with no body: these DELETEs send an empty JSON object.
@@ -30,6 +32,8 @@ export async function send<T>(request: Promise<{ data?: T; error?: unknown; resp
       weekday: body?.weekday ?? undefined,
       bookings: body?.bookings ?? undefined,
       total: body?.total ?? undefined,
+      key: body?.key ?? undefined,
+      feature: body?.feature ?? undefined,
       data,
     };
   } catch {
@@ -37,20 +41,31 @@ export async function send<T>(request: Promise<{ data?: T; error?: unknown; resp
   }
 }
 
+/** A booking's client where the console shows it: an erased client (ZIF-58) reads "Erased client" in
+ * muted text, so it never looks like a blank name or like a real client's. */
+export function ClientName({ booking }: { booking: { client_name: string; client_erased: boolean } }) {
+  const t = useTranslations("Console.clients");
+  const label = clientLabel(booking, t("erased"));
+  return booking.client_erased ? <i className={styles.erased}>{label}</i> : label;
+}
+
 /** The message for an answer no screen handles itself. */
-export function problem(outcome: Outcome<unknown>): "busy" | "unreachable" | "invalidRequest" | "unexpected" {
+export function problem(outcome: Outcome<unknown>): "busy" | "unreachable" | "invalidRequest" | "planLimit" | "unexpected" {
   if (outcome.status === 0) return "unreachable";
+  // The upgrade message that names the feature and links to the Plan tab is the console's (Shell, `call`).
+  if (outcome.status === 402 && outcome.code === "plan_limit") return "planLimit";
   if (outcome.status === 503) return "busy";
   if (outcome.status === 422) return "invalidRequest";
   return "unexpected";
 }
 
-export function Screen({ children }: { children: ReactNode }) {
+/** wide: a list or a record (the admin's businesses), not a form. */
+export function Screen({ wide, children }: { wide?: boolean; children: ReactNode }) {
   return (
     <>
       <Header />
       <main className={styles.screen}>
-        <div className={styles.col}>{children}</div>
+        <div className={wide ? `${styles.col} ${styles.colWide}` : styles.col}>{children}</div>
       </main>
     </>
   );

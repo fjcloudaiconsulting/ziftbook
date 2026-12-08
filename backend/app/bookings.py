@@ -16,7 +16,7 @@ import secrets
 from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
-from typing import Annotated, Any, Literal, NamedTuple, Self, get_args
+from typing import Annotated, Any, Literal, NamedTuple, Self
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
@@ -33,8 +33,11 @@ from app import (
     availability,
     business_settings,
     clients,
+    entitlements,
     jobs,
     limits,
+    logs,
+    mail,
     members,
     passwords,
     schedule,
@@ -44,8 +47,9 @@ from app import (
 from app import time_off as time_off_module
 from app.business_settings import Locale
 from app.clients import ClientName, Phone, PolicyVersion, Purpose
+from app.currencies import Currency
 from app.db import SessionLocal, count_after_commit, join_tenant, tenant_context
-from app.errors import ApiError, Error
+from app.errors import CLIENT_ERASED, CLIENT_NAME, ApiError, Error
 from app.services import STRICT, DescriptionText, Price, multiline
 
 logger = logging.getLogger(__name__)
@@ -67,7 +71,8 @@ MAX_AGENDA_WINDOW = timedelta(days=8)  # a 7-day local week across a clock chang
 
 class BookingIn(BaseModel):
     # Field by field: nothing a client sends can name a business, a currency, a price, a status,
-    # a source or a platform account. There is no user_id field here and never will be.
+    # a source or a platform account. There is no user_id field here and never will be. (The
+    # currency the page SHOWED rides the query, create()'s shown_currency: compared, never stored.)
     model_config = STRICT  # app.services.STRICT: strict=True, extra="forbid"
     # time_off.Instant, NEVER a bare AwareDatetime. Two independent reasons, each fatal:
     #   * {"starts_at": "0001-01-01T00:00:00+00:00"} makes astimezone() raise OverflowError, which
@@ -87,7 +92,8 @@ class BookingIn(BaseModel):
     turnstile_token: Annotated[str, StringConstraints(max_length=2048)] | None = None
     # A body bound only: the real check is message_text(), so the 422 names the field.
     message: Annotated[str, StringConstraints(max_length=4000)] | None = None
-    # ZIF-158. Required while the business's payment step is on (offer()), refused while it is not.
+    # ZIF-158. Required while the service has a payment step (payments.rule_for), refused while it
+    # has none, and one of the kinds its rule offers (KINDS, ZIF-62).
     payment: Literal["check", "pay"] | None = None
 
 
@@ -99,6 +105,25 @@ class PaymentStart(BaseModel):
     client_secret: str
     type: Literal["payment", "setup"]
     expires_at: datetime  # the checkout hold ends then
+
+
+class PaymentStep(NamedTuple):
+    """A booking's payment step (ZIF-62, app.payments.rule_for): the account it is paid on, the
+    service's rule, snapshotted on the booking, and what a `pay` charges."""
+
+    account: str
+    rule: str  # a KINDS key: choice, deposit or prepaid
+    due_minor: int
+    source: str  # ZIF-80: the booking's source, which picks the plan's platform fee
+
+
+# The kinds of payment each rule lets the client pick: a card check only while paying in full is the
+# alternative, since a check holds the full price.
+KINDS: dict[str, tuple[str, ...]] = {
+    "choice": ("check", "pay"),
+    "deposit": ("pay",),
+    "prepaid": ("pay",),
+}
 
 
 class BookingCore(BaseModel):
@@ -305,8 +330,18 @@ class BookingRow(BaseModel):
     worker_id: UUID
     worker_display_name: str | None
     client_id: UUID
-    client_name: str
+    client_name: str = Field(description=CLIENT_NAME)
+    client_erased: bool = Field(description=CLIENT_ERASED)
     created_at: datetime  # "booked online 2 hours ago"
+
+
+class PaymentFees(BaseModel):
+    """ZIF-80: every fee on the charge. Stripe's is null until its balance transaction reports it,
+    and so is what the business receives (the amount less both fees, before any refund)."""
+
+    stripe_fee_minor: int | None
+    application_fee_minor: int
+    net_minor: int | None
 
 
 class PaymentFact(BaseModel):
@@ -316,6 +351,7 @@ class PaymentFact(BaseModel):
     currency: str
     refunded_minor: int
     refund_failed: bool  # Stripe could not send the refund: the business resolves it in Stripe
+    fees: PaymentFees | None  # owners only (ZIF-80): null for a worker
 
 
 class PendingOut(BookingRow):
@@ -325,10 +361,18 @@ class PendingOut(BookingRow):
     payment: PaymentFact | None
 
 
-class AgendaOut(BookingRow):
+class BookingFacts(BookingRow):
     expires_at: datetime | None  # set while a hold is live; null once settled
     status: str
     source: str  # booking_page, merchant (a walk-in) or marketplace
+
+
+class AgendaOut(BookingFacts):
+    # ZIF-174: the gap the service keeps after this booking, as availability computes it today (the
+    # service's own buffer, else the business's percentage of the booking's length), so the
+    # calendar draws it as part of the booking, not as free time. 0 for a booking availability does
+    # not count (a no-show). Not snapshotted: a buffer is a scheduling rule, not evidence.
+    buffer_minutes: int
 
 
 class EventOut(BaseModel):
@@ -339,7 +383,7 @@ class EventOut(BaseModel):
     details: dict[str, Any] | None
 
 
-class BookingDetailOut(AgendaOut):
+class BookingDetailOut(BookingFacts):
     client_email: str | None
     client_phone: str | None
     client_message: str | None
@@ -352,13 +396,19 @@ class BookingDetailOut(AgendaOut):
     # panel never offers Accept on it (PATCH would 409).
     expired: bool
     payment: PaymentFact | None  # the live payment, else the newest
+    # ZIF-62. The booking's payment rule and what it asked online, as fixed when it was placed; both
+    # null for a booking placed with no payment step. A deposit's rest, price minus payment_due, is
+    # paid at the appointment.
+    payment_rule: Literal["choice", "deposit", "prepaid"] | None
+    payment_due: Price | None
     history: list[EventOut]
 
 
 LOCK = text("SELECT pg_advisory_xact_lock(:key, hashtext(current_setting('app.tenant_id')))")
 
 SERVICE = text("""
-SELECT now() AS now, name, price_amount_minor, price_currency, duration_minutes, buffer_minutes
+SELECT now() AS now, name, price_amount_minor, price_currency, duration_minutes, buffer_minutes,
+       payment_rule, deposit_pct
 FROM services
 WHERE id = :service_id AND archived_at IS NULL
 FOR SHARE
@@ -432,7 +482,8 @@ INSERT INTO bookings (
   service_name, price_amount_minor, price_currency, duration_minutes, cancellation_policy_text,
   auto_confirm_at_booking, worker_display_name, free_cancellation_hours, reschedule_cutoff_hours,
   original_starts_at, earliest_starts_at, max_reschedules,
-  client_name, client_phone, client_message, checkout_hash, booked_as)
+  client_name, client_phone, client_message, checkout_hash, booked_as,
+  payment_rule, payment_due_minor)
 VALUES (
   current_setting('app.tenant_id')::uuid, :client_id, :worker_id, :service_id,
   :starts_at, :starts_at + make_interval(mins => :duration_minutes), :status, :expires_at,
@@ -444,7 +495,9 @@ VALUES (
   :client_name, :client_phone, :client_message, :checkout_hash,
   -- ZIF-146: the account whose live session proved this booking; never from a body, NULL for a
   -- guest or a merchant. Personal data: no merchant query selects it.
-  :booked_as)
+  :booked_as,
+  -- ZIF-62: the payment step's rule and amount, NULL for a booking with none.
+  :payment_rule, :payment_due_minor)
 RETURNING id, status, starts_at, ends_at
 """)
 
@@ -456,19 +509,23 @@ VALUES (current_setting('app.tenant_id')::uuid, :booking_id, :event, CAST(:ip AS
         CAST(:details AS jsonb))
 """)
 
-# The columns QUEUE and RANGE share, so the two lists can never drift apart.
+# The columns QUEUE and RANGE share, so the two lists can never drift apart. An erased client's
+# name is '' and the erasure blanks its bookings' snapshot (ZIF-58), so client_name is '' exactly
+# when client_erased is true, with no CASE.
 LIST_COLUMNS = """
 b.id, b.starts_at, b.ends_at, b.service_id, b.service_name,
 jsonb_build_object('amount_minor', b.price_amount_minor, 'currency', b.price_currency) AS price,
 b.worker_id, b.worker_display_name, b.client_id, coalesce(b.client_name, c.name) AS client_name,
-b.created_at
+c.erased_at IS NOT NULL AS client_erased, b.created_at
 """
 
 # A booking's payment `p` as PaymentFact reads it, for the detail and the queue alike.
 PAYMENT_COLUMNS = """
 p.kind AS payment_kind, p.status AS payment_status, p.amount_minor AS payment_amount_minor,
 p.currency AS payment_currency, p.refunded_minor AS payment_refunded_minor,
-p.refund_failed_at IS NOT NULL AS payment_refund_failed
+p.refund_failed_at IS NOT NULL AS payment_refund_failed,
+p.stripe_fee_minor AS payment_stripe_fee_minor,
+p.application_fee_minor AS payment_application_fee_minor
 """
 
 # ponytail: limit=50 (100 max) with no cursor, so a business holding more live pendings than that
@@ -508,9 +565,10 @@ LIMIT :limit
 # ponytail: no limit or cursor. The 8-day span cap is the bound (one worker's day holds a few dozen
 # bookings at most); the upgrade is a (starts_at, id) cursor like app/clients.py:63.
 RANGE = text(f"""
-SELECT {LIST_COLUMNS}, b.expires_at, b.status, b.source
+SELECT {LIST_COLUMNS}, b.expires_at, b.status, b.source, s.buffer_minutes AS service_buffer
 FROM bookings b
 JOIN clients c ON c.tenant_id = b.tenant_id AND c.id = b.client_id
+JOIN services s ON s.tenant_id = b.tenant_id AND s.id = b.service_id
 WHERE b.starts_at < :to AND b.ends_at > :from
   AND b.starts_at > CAST(:from AS timestamptz) - interval '12 hours'
   AND b.status = ANY(CAST(:statuses AS text[]))
@@ -529,12 +587,16 @@ SELECT {LIST_COLUMNS}, b.expires_at, b.status, b.source, wm.user_id AS worker_us
        b.cancellation_policy_text, b.reschedule_count, b.max_reschedules,
        coalesce(b.status = ANY(CAST(:expiring AS text[])) AND b.expires_at <= now(), false)
          AS expired,
-       {PAYMENT_COLUMNS}
+       {PAYMENT_COLUMNS}, b.payment_rule,
+       CASE WHEN b.payment_due_minor IS NOT NULL THEN
+         jsonb_build_object('amount_minor', b.payment_due_minor, 'currency', b.price_currency)
+       END AS payment_due
 FROM bookings b
 JOIN clients c ON c.tenant_id = b.tenant_id AND c.id = b.client_id
 JOIN memberships wm ON wm.tenant_id = b.tenant_id AND wm.id = b.worker_id
 LEFT JOIN LATERAL (
-  SELECT kind, status, amount_minor, currency, refunded_minor, refund_failed_at
+  SELECT kind, status, amount_minor, currency, refunded_minor, refund_failed_at,
+         stripe_fee_minor, application_fee_minor
   FROM booking_payments
   WHERE tenant_id = b.tenant_id AND booking_id = b.id
   ORDER BY (status <> 'canceled') DESC, created_at DESC LIMIT 1) p ON true
@@ -591,6 +653,14 @@ CLIENT_MAIL_PER_TENANT_HOUR = 300
 CLIENT_MAIL_PUBLIC_PER_TENANT_HOUR = 300
 
 
+# Whether the booking's client is erased (ZIF-58).
+ERASED_CLIENT = text("""
+SELECT c.erased_at IS NOT NULL FROM bookings b
+JOIN clients c ON c.tenant_id = b.tenant_id AND c.id = b.client_id
+WHERE b.id = :id
+""")
+
+
 def email(
     db: Session,
     tenant_id: UUID,
@@ -618,7 +688,12 @@ def email(
     counted. Counted in the caller's transaction (every caller holds the tenant's booking lock, so
     no one else waits on these keys): no second connection, and a rolled-back booking uncounts.
     """
-    if user_id is None:
+    # ZIF-58: a mail to an erased client goes through its contact hold, bounded by the hold's
+    # lifetime and by real events (an erasure, a refund's outcome); a quota that dropped it would
+    # leave the person no channel, and nothing would enqueue it again.
+    if user_id is None and not (
+        template in mail.HOLD_TEMPLATES and db.scalar(ERASED_CLIENT, {"id": booking_id})
+    ):
         source = "merchant" if merchant else "public"
         key = f"mail_tenant:{tenant_id}" if merchant else f"mail_tenant_public:{tenant_id}"
         limit = CLIENT_MAIL_PER_TENANT_HOUR if merchant else CLIENT_MAIL_PUBLIC_PER_TENANT_HOUR
@@ -663,9 +738,10 @@ def email_merchants(
 def remind(
     db: Session, tenant_id: UUID, booking_id: UUID, starts_at: datetime, now: datetime
 ) -> None:
-    """Enqueue the 24h-ahead reminder, unless the start is already less than 24h away (R3)."""
+    """Enqueue the 24h-ahead reminder, unless the start is already less than 24h away (R3) or the
+    plan has no email_reminders (ZIF-78)."""
     due_at = starts_at - timedelta(hours=24)
-    if due_at <= now:
+    if due_at <= now or not entitlements.entitlements(db).flag("email_reminders"):
         return
     jobs.enqueue(
         db,
@@ -733,17 +809,79 @@ WHERE id = :id AND starts_at > now()
 RETURNING id, status
 """)
 
+# ZIF-58: no statement moves an erased client's booking. An erasure keeps a confirmed booking that
+# has already started; moved to a later time it would be a live appointment of a client who can
+# no longer be told, and that no erasure could end again. A qualifier, not a pre-check, in each of
+# the three moving statements (RESCHEDULE, PENDING_MOVE, MOVE): zero rows, answered as 409.
+CLIENT_NOT_ERASED = """
+NOT EXISTS (SELECT 1 FROM clients c
+            WHERE c.tenant_id = bookings.tenant_id AND c.id = bookings.client_id
+              AND c.erased_at IS NOT NULL)"""
+
+# ZIF-58. An erasure ends the client's live bookings before the erase core runs, which refuses a
+# client that still has one. Live is the core's own test, at :at: confirmed and still to come, or
+# pending or in checkout with its hold running. A checkout expires (as EXPIRE_ONE gives it back);
+# the rest are cancelled by the merchant, a full refund. Each gets its event, with the erasure's
+# reason and the acting member, if any (and :at, so settle knows when the erasure was). At the
+# erasure's own time unless :at says otherwise: a
+# re-applied erasure passes the first one's, so what it ended ends again, even a booking that has
+# started since. The business is named, besides row-level security, as the erase core names it.
+END_FOR_ERASURE = text("""
+WITH ended AS (
+  UPDATE bookings
+  SET status = CASE WHEN status = 'awaiting_payment' THEN 'expired'
+                    ELSE 'cancelled_by_merchant' END
+  WHERE tenant_id = :tenant_id AND client_id = :client_id
+    AND ((status = 'confirmed' AND starts_at > coalesce(CAST(:at AS timestamptz), now()))
+         OR (status IN ('pending', 'awaiting_payment')
+             AND expires_at > coalesce(CAST(:at AS timestamptz), now())))
+  RETURNING tenant_id, id, status)
+INSERT INTO booking_events (tenant_id, booking_id, event, actor_user_id, details)
+SELECT tenant_id, id, status, :actor_user_id,
+       jsonb_strip_nulls(jsonb_build_object('reason', CAST(:reason AS text),
+                                            'erased_at', CAST(:at AS timestamptz)))
+FROM ended
+RETURNING booking_id
+""")
+
+
+def end_for_erasure(
+    db: Session,
+    tenant_id: UUID,
+    client_id: UUID,
+    *,
+    reason: Literal["client_erased", "account_erased", "erasure_reapplied"],
+    at: datetime | None = None,
+    actor_user_id: UUID | None = None,
+) -> list[UUID]:
+    """End the client's live bookings for its erasure, in the erasure's transaction, which holds
+    LOCK. Returns the ended bookings' ids; settling their money is the caller's
+    (payments.settle_ended)."""
+    return list(
+        db.scalars(
+            END_FOR_ERASURE,
+            {
+                "tenant_id": tenant_id,
+                "client_id": client_id,
+                "reason": reason,
+                "at": at,
+                "actor_user_id": actor_user_id,
+            },
+        )
+    )
+
+
 # earliest_starts_at = LEAST(earliest_starts_at, :new): it only ever goes down (D7/D8), and the
 # CHECK pair (ck_bookings_earliest_starts_at, ck_bookings_earliest_starts_at_current) is the
 # database's own backstop on that guarantee. `status = 'confirmed'` (never 'pending': D7, a
 # pending booking is never rescheduled) and `reschedule_count = :seen` (the client's echo,
 # re-checked under the row's own write -- test 15's fence) are both qualifiers, not pre-checks:
 # a stale echo or a status this statement doesn't match updates zero rows, answered as 409.
-RESCHEDULE = text("""
+RESCHEDULE = text(f"""
 UPDATE bookings SET starts_at = :new, ends_at = :new + (ends_at - starts_at),
                     earliest_starts_at = LEAST(earliest_starts_at, :new),
                     reschedule_count = reschedule_count + 1
-WHERE id = :id AND status = 'confirmed' AND reschedule_count = :seen
+WHERE id = :id AND status = 'confirmed' AND reschedule_count = :seen AND {CLIENT_NOT_ERASED}
 RETURNING id, starts_at, ends_at, reschedule_count
 """)
 
@@ -754,10 +892,11 @@ RETURNING id, starts_at, ends_at, reschedule_count
 PENDING_MOVES = 3
 # ZIF-158: how long a checkout holds the slot while the client's card is checked.
 AWAITING_PAYMENT_TTL = timedelta(minutes=30)
-PENDING_MOVE = text("""
+PENDING_MOVE = text(f"""
 UPDATE bookings SET starts_at = :new, ends_at = :new + (ends_at - starts_at),
                     original_starts_at = :new, earliest_starts_at = :new
 WHERE id = :id AND status = 'pending' AND expires_at > now() AND starts_at > now()
+  AND {CLIENT_NOT_ERASED}
 RETURNING id, starts_at, ends_at, reschedule_count
 """)
 
@@ -811,6 +950,7 @@ def place(
     client_message: str | None = None,
     checkout_hash: bytes | None = None,
     booked_as: UUID | None = None,
+    step: PaymentStep | None = None,
     metric: dict[str, str] | None = None,
 ) -> tuple[Row[Any], UUID]:
     """The one insert path for a new booking (ZIF-57): the public create() and the merchant's both
@@ -868,6 +1008,8 @@ def place(
                         "client_message": client_message,
                         "checkout_hash": checkout_hash,
                         "booked_as": booked_as,
+                        "payment_rule": step.rule if step is not None else None,
+                        "payment_due_minor": step.due_minor if step is not None else None,
                     },
                 ).one()
                 # Inside the winning savepoint, immediately after the booking insert.
@@ -911,11 +1053,11 @@ def place(
 # moving a booking must not spend it). earliest_starts_at takes LEAST because
 # ck_bookings_earliest_starts_at_current forces it when moving earlier; moving later leaves the
 # refund anchor where it was. `status = 'confirmed'` is a qualifier, as RESCHEDULE's: D7.
-MOVE = text("""
+MOVE = text(f"""
 UPDATE bookings SET starts_at = :new, ends_at = :new + (ends_at - starts_at),
                     worker_id = :worker, worker_display_name = :name,
                     earliest_starts_at = LEAST(earliest_starts_at, :new)
-WHERE id = :id AND status = 'confirmed'
+WHERE id = :id AND status = 'confirmed' AND {CLIENT_NOT_ERASED}
 RETURNING id, starts_at, ends_at, worker_id
 """)
 
@@ -984,7 +1126,8 @@ def book_online(
     message: str | None,
     payment: Literal["check", "pay"] | None,
     checkout_hash: bytes,
-) -> tuple[BookingOut, str | None, datetime | None]:
+    shown_currency: str | None = None,
+) -> tuple[BookingOut, PaymentStep | None, datetime | None]:
     """A client's own booking from the booking page (create()). The caller holds the tenant lock
     (its transaction's first statement) and catches OperationalError as 503 busy.
 
@@ -994,10 +1137,15 @@ def book_online(
     SHARE, before anything is written (held()): a session ended since step 0 is 401
     unauthenticated, so nothing is written under an identity that is gone.
 
-    Returns the booking, and while the business's payment step is on, the Stripe account to check
-    the card on and the hold's deadline: the booking is then `awaiting_payment`, keeps
+    Returns the booking, and while the service has a payment step, the step (the Stripe account, the
+    rule and the amount, snapshotted on the booking) and the hold's deadline: the booking is then
+    `awaiting_payment`, keeps
     checkout_hash (ZB-15), and nobody is told yet (payments.reconcile announces it once the card
     is checked).
+
+    shown_currency: the currency the booking page showed the price in, or None from a page that
+    sends none (the previous release's). A currency change relabels the service row (0066's
+    cascade), so it is compared with that row as read FOR SHARE below.
     """
     # 2. FOR SHARE is mandatory: archiving takes FOR NO KEY UPDATE and the booking's foreign
     #    key check only KEY SHARE, so without this a booking can land on a service archived
@@ -1009,8 +1157,17 @@ def book_online(
     # ZIF-145. After Turnstile and the limits, so unpublished answers like unknown (F10);
     # before any write. A booking that read published=true before a concurrent unpublish
     # commits still lands: it was placed first, and the owner sees it.
-    if not settings.published:
+    if not settings.published or business_settings.suspended(db):
         raise ApiError(404, "not_found")
+    # ZIF-102. The owner changed the currency after the page showed the price: the client has not
+    # seen this price, so nothing is booked and the page reloads its prices. Under the service's
+    # FOR SHARE: a change committed before it is read here. A change that starts after it either
+    # waits for this transaction and then finds this booking (locked_bookings), or, when it took
+    # tenants before this booking's foreign key check does, deadlocks with it; Postgres then aborts
+    # one of the two (this booking answers 503 busy, the change 503 busy). Neither books a price the
+    # client did not see.
+    if shown_currency is not None and shown_currency != row.price_currency:
+        raise ApiError(409, "currency_changed")
     opening = schedule.envelope(db)  # 4: once, never per worker or per day
     hours, names = availability.candidates(db, service_id, member_id)
     candidates = sorted(hours)  # 5
@@ -1018,19 +1175,25 @@ def book_online(
     #    422 with nothing written - regardless of whether anything was withdrawn.
     # ZB-27: the legacy version still reads back from stored rows, but a NEW booking takes only
     # the wording the booking page offers.
-    if policy_version not in {clients.policy_version_for(loc) for loc in get_args(Locale)}:
-        raise ApiError(422, "unknown_policy_version")
-    clients.texts_for(policy_version, consents)
+    clients.require_offered(policy_version, consents)
     phone = clients.e164(db, phone)  # ZIF-152: also a 422 before any write, after the 404s
     message = message_text(message)  # ZIF-157: likewise
-    # ZIF-158. Before any write. The step is the business's (offer() fails open), never the
-    # client's to skip or to ask for.
+    # ZIF-158. Before any write. The step is the business's and the service's (rule_for() fails
+    # open), never the client's to skip or to ask for, and the kind is one the rule offers (ZIF-62).
     from app import payments  # here: payments imports this module
 
-    stripe_account = payments.offer(db, settings, row.price_amount_minor, row.price_currency)
-    if stripe_account is not None and payment is None:
+    source = "booking_page"
+    step = payments.rule_for(
+        payments.available(db, settings),
+        payments.effective_rule(db, row.payment_rule),  # ZIF-78: what the booking snapshots
+        row.deposit_pct,
+        row.price_amount_minor,
+        row.price_currency,
+        source,
+    )
+    if step is not None and payment is None:
         raise ApiError(422, "payment_required")
-    if stripe_account is None and payment is not None:
+    if payment is not None and (step is None or payment not in KINDS[step.rule]):
         raise ApiError(422, "payment_not_offered")
     proven = proof is not None
     if proof is not None and not held(db, proof):
@@ -1121,7 +1284,7 @@ def book_online(
     expires_at = (
         None if status == "confirmed" else row.now + timedelta(hours=settings.pending_ttl_hours)
     )
-    if stripe_account is not None:
+    if step is not None:
         status, expires_at = "awaiting_payment", row.now + AWAITING_PAYMENT_TTL
     queue = by_load(eligible, booked_rows, day, zone)
     booking, candidate = place(
@@ -1135,12 +1298,13 @@ def book_online(
         starts_at=starts_at,
         status=status,
         expires_at=expires_at,
-        source="booking_page",
+        source=source,
         client_name=name,
         client_phone=phone,
         client_message=message,
-        checkout_hash=checkout_hash if stripe_account is not None else None,
+        checkout_hash=checkout_hash if step is not None else None,
         booked_as=proof.user_id if proof is not None else None,
+        step=step,
         metric={"booking.proven": "true" if proven else "false"},
         event={
             "ip": origin_ip,
@@ -1151,7 +1315,7 @@ def book_online(
             "details": None,
         },
     )
-    if stripe_account is not None:
+    if step is not None:
         assert expires_at is not None
         # The deadline job: whatever the client does or does not, an open intent is cancelled then.
         jobs.enqueue(
@@ -1176,7 +1340,7 @@ def book_online(
         worker_display_name=names[candidate],
         cancellation_policy_text=settings.cancellation_policy_text or None,
     )
-    return out, stripe_account, expires_at
+    return out, step, expires_at
 
 
 def give_back(placements: list[str]) -> None:
@@ -1233,7 +1397,16 @@ router = APIRouter(prefix="/api/public", tags=["bookings"])
     responses={s: {"model": Error} for s in (403, 404, 409, 415, 422, 429, 503)},
 )
 def create(  # sync def: turnstile.verify's urlopen blocks, and runs in FastAPI's threadpool
-    tenant_id: UUID, service_id: UUID, new: BookingIn, request: Request, response: Response
+    tenant_id: UUID,
+    service_id: UUID,
+    new: BookingIn,
+    request: Request,
+    response: Response,
+    # ZIF-102. The currency the page showed the price in (409 currency_changed if it no longer is).
+    # In the query, not the strict body: an API still on the previous release ignores an unknown
+    # query parameter but refuses an unknown body key, so a page from this release books through
+    # either during a rolling deploy. Optional: a page from the previous release sends none.
+    shown_currency: Annotated[Currency | None, Query()] = None,
 ) -> BookingOut:
     """Book a free slot straight away, as a guest or signed in. The address is `proven` only for
     its own signed-in account; a guest's booking never changes an existing client (ZIF-157)."""
@@ -1301,7 +1474,7 @@ def create(  # sync def: turnstile.verify's urlopen blocks, and runs in FastAPI'
         with tenant_context(tenant_id) as db:
             # 1. The first statement of the transaction, always, nothing above it.
             db.execute(LOCK, {"key": LOCK_KEY})
-            out, stripe_account, expires_at = book_online(
+            out, step, expires_at = book_online(
                 db,
                 tenant_id=tenant_id,
                 service_id=service_id,
@@ -1319,6 +1492,7 @@ def create(  # sync def: turnstile.verify's urlopen blocks, and runs in FastAPI'
                 message=new.message,
                 payment=new.payment,
                 checkout_hash=checkout_digest(secret),
+                shown_currency=shown_currency,
             )
         placed = True  # committed: the reservation stands
     except OperationalError:
@@ -1334,12 +1508,12 @@ def create(  # sync def: turnstile.verify's urlopen blocks, and runs in FastAPI'
         # transaction has closed (the with block above has exited by the time this runs).
         if not placed:
             give_back(reserved)
-    if stripe_account is not None:
+    if step is not None:
         assert expires_at is not None
         from app import payments  # here: payments imports this module
 
         assert new.payment is not None  # book_online refuses a payment step without it
-        out.payment = payments.start(tenant_id, stripe_account, out, expires_at, new.payment)
+        out.payment = payments.start(tenant_id, step, out, expires_at, new.payment)
         response.set_cookie(
             checkout_cookie(out.id),
             secret,
@@ -1355,8 +1529,9 @@ def create(  # sync def: turnstile.verify's urlopen blocks, and runs in FastAPI'
 merchant_router = APIRouter(prefix="/api", tags=["booking-approvals"])
 
 
-def payment_fact(row: Row[Any]) -> PaymentFact | None:
-    """The PAYMENT_COLUMNS of a row, or None when the booking has no payment."""
+def payment_fact(row: Row[Any], owner: bool) -> PaymentFact | None:
+    """The PAYMENT_COLUMNS of a row, or None when the booking has no payment. Its fees are an
+    owner's only (ZIF-80): what the business makes on a booking is not every worker's to read."""
     if row.payment_kind is None:
         return None
     return PaymentFact(
@@ -1366,6 +1541,17 @@ def payment_fact(row: Row[Any]) -> PaymentFact | None:
         currency=row.payment_currency,
         refunded_minor=row.payment_refunded_minor,
         refund_failed=row.payment_refund_failed,
+        fees=PaymentFees(
+            stripe_fee_minor=row.payment_stripe_fee_minor,
+            application_fee_minor=row.payment_application_fee_minor,
+            net_minor=None
+            if row.payment_stripe_fee_minor is None
+            else row.payment_amount_minor
+            - row.payment_stripe_fee_minor
+            - row.payment_application_fee_minor,
+        )
+        if owner
+        else None,
     )
 
 
@@ -1387,7 +1573,10 @@ def pending(
     ).all()
     response.headers["Cache-Control"] = "no-store"
     return [
-        PendingOut.model_validate({**row._mapping, "payment": payment_fact(row)}) for row in rows
+        PendingOut.model_validate(
+            {**row._mapping, "payment": payment_fact(row, members.is_owner(current))}
+        )
+        for row in rows
     ]
 
 
@@ -1417,7 +1606,23 @@ def agenda(
         },
     ).all()
     response.headers["Cache-Control"] = "no-store"
-    return [AgendaOut.model_validate(row, from_attributes=True) for row in rows]
+    if not rows:
+        return []
+    pct = business_settings.read(current.db).buffer_pct
+    return [
+        AgendaOut.model_validate(
+            {
+                **row._mapping,
+                # Only a booking availability counts keeps a gap: a no-show frees its time.
+                "buffer_minutes": availability.booking_buffer(
+                    row.starts_at, row.ends_at, row.service_buffer, pct
+                )
+                if row.status in availability.OCCUPYING
+                else 0,
+            }
+        )
+        for row in rows
+    ]
 
 
 # Events nobody acts on: the clock and Stripe (ZIF-158) write them.
@@ -1468,7 +1673,12 @@ def detail(booking_id: UUID, current: auth.CurrentSession, response: Response) -
     ]
     response.headers["Cache-Control"] = "no-store"
     return BookingDetailOut.model_validate(
-        {**row._mapping, "payment": payment_fact(row), "history": history}, from_attributes=True
+        {
+            **row._mapping,
+            "payment": payment_fact(row, members.is_owner(current)),
+            "history": history,
+        },
+        from_attributes=True,
     )
 
 
@@ -1518,7 +1728,9 @@ def transition(
     if (
         row.status == "pending"
         and not members.is_owner(current)
-        and not business_settings.read(current.db).workers_answer_requests
+        and not business_settings.effective(
+            current.db, business_settings.read(current.db)
+        ).workers_answer_requests
     ):
         raise ApiError(403, "owner_only")
     # 3d, ZB-02 (D5): any transition that would refund a paid payment is the owner's, because the
@@ -1700,6 +1912,9 @@ def tell_team(
             )
 
 
+PAUSED = text("SELECT access_paused_at IS NOT NULL FROM memberships WHERE id = :id")
+
+
 @merchant_router.post(
     "/bookings",
     name="create",
@@ -1723,12 +1938,24 @@ def book(
         raise ApiError(404, "not_found")
     if not may_book_for(current, new.member_id):  # 3
         raise ApiError(403, "owner_only")
+    # ZIF-78. Named, not left to step 7's slot_unavailable: the owner can see the team, and the
+    # time is not what is wrong. Under the lock, which the enforce job does not take: a pause
+    # landing after this read lets this one booking through, and it stays as existing ones do.
+    if new.member_id is not None and db.scalar(PAUSED, {"id": new.member_id}):
+        raise ApiError(409, "member_paused")
     # 4. An off-grid "anyone" would pick by load and could land on someone on holiday.
     if new.override and new.member_id is None:
         raise ApiError(422, "member_required")
-    # 5. Checked, not left to the foreign key (a 500); RLS makes another business's id unknown.
+    # 5. Checked, not left to the foreign key (a 500); RLS makes another business's id unknown,
+    # and an erased client is unknown too (ZIF-58). Under the lock, so no erasure lands between.
     if new.client_id is not None:
-        if db.scalar(text("SELECT 1 FROM clients WHERE id = :id"), {"id": new.client_id}) is None:
+        if (
+            db.scalar(
+                text("SELECT 1 FROM clients WHERE id = :id AND erased_at IS NULL"),
+                {"id": new.client_id},
+            )
+            is None
+        ):
             raise ApiError(422, "unknown_client")
         client_id = new.client_id
     else:
@@ -1909,7 +2136,9 @@ def reschedule(
         ):
             raise ApiError(409, "slot_unavailable") from None
         raise
-    if moved is None:  # lost a race under our own lock: the UPDATE's qualifier is the authority
+    # Lost a race under our own lock, or the client is erased (ZIF-58): the UPDATE's qualifiers are
+    # the authority.
+    if moved is None:
         raise ApiError(409, "invalid_transition")
     origin_ip, user_agent = auth.origin(request)
     db.execute(
@@ -1997,22 +2226,30 @@ def sweep() -> int:
     # The ids in their own short session, closed before the loop: the worker's pool is exactly 21.
     with SessionLocal() as session:
         tenant_ids = session.scalars(text("SELECT id FROM tenants")).all()
-    expired = 0
+    expired = failed = 0
     with tracing.span("bookings.sweep", SpanKind.INTERNAL, {"tenants": len(tenant_ids)}) as span:
         # ponytail: one transaction per tenant per sweep; upgrade to a SECURITY DEFINER "tenants
-        # with due expiry" once the tenant count matters. A failure raises: the worker retries the
-        # whole sweep next poll, so a tenant that always fails blocks the ones after it (and pings).
+        # with due expiry" once the tenant count matters. A tenant that fails is logged and the
+        # sweep goes on to the next (ZIF-58: its refunds' re-arm must not wait on another's
+        # failure); it raises at the end, so the worker withholds its ping and retries next poll.
         for tenant_id in tenant_ids:
-            with tenant_context(tenant_id) as db:
-                db.execute(LOCK, {"key": LOCK_KEY})  # 1: first, like every booking writer
-                # RETURNING, not rowcount: Session.execute gives a Result, which has none (mypy).
-                count = len(db.execute(EXPIRE, {"expiring": list(availability.EXPIRING)}).all())
-                if count:
-                    logger.info("bookings expired", extra={"count": count})
-                expired += count
-                # After EXPIRE, so a hold that just lapsed is seen as lapsed (ZIF-158).
-                payments.enqueue_unsettled(db, tenant_id)
-                # until the booking_holds drop: unproven addresses are kept at most ~24h
-                db.execute(SWEEP_HOLDS)
+            try:
+                with tenant_context(tenant_id) as db:
+                    db.execute(LOCK, {"key": LOCK_KEY})  # 1: first, like every booking writer
+                    # RETURNING, not rowcount: Session.execute gives a Result, which has none.
+                    count = len(db.execute(EXPIRE, {"expiring": list(availability.EXPIRING)}).all())
+                    if count:
+                        logger.info("bookings expired", extra={"count": count})
+                    expired += count
+                    # After EXPIRE, so a hold that just lapsed is seen as lapsed (ZIF-158).
+                    payments.enqueue_unsettled(db, tenant_id)
+                    # until the booking_holds drop: unproven addresses are kept at most ~24h
+                    db.execute(SWEEP_HOLDS)
+            except Exception:
+                failed += 1
+                with logs.bound(tenant_id=str(tenant_id)):
+                    logger.exception("business sweep failed", extra={"sweep": "bookings"})
         span.set_attribute("expired", expired)
+    if failed:
+        raise RuntimeError(f"the booking sweep failed for {failed} businesses")
     return expired

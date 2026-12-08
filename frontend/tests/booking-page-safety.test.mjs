@@ -93,6 +93,9 @@ const ALLOWED = new Map([
   ["[slug]/footer.tsx", new Set(["href"])],
   // The language switcher: the current page's own path (usePathname), with only the locale changed.
   ["_ui/header.tsx", new Set(["pathname"])],
+  // These contact links fix the mailto scheme and percent-encode the address.
+  ["_ui/contact-line.tsx", new Set(["mailtoHref(email)"])],
+  ["booking/manage-booking.tsx", new Set(["mailtoHref(contact)"])],
   // A service's photo thumb URL on an <img>, as on the services page: never runs script, img-src limits it.
   ["_ui/service-tile.tsx", new Set(["photo"])],
 ]);
@@ -124,6 +127,8 @@ function unsafeLinks(file, text) {
 const NAVIGATION_ALLOWED = new Map([
   // `base` is `/${page.slug}` (services-page.tsx); checkoutUrl() returns `/${slug}/book?...` (lib/booking-page.ts).
   ["[slug]/services-page.tsx", new Set(["base", "checkoutUrl(page.slug"])],
+  // Locale changes keep the current page's path and query.
+  ["_ui/header.tsx", new Set(['`${pathname}${window.location.search}`'])],
 ]);
 
 function unsafeNavigations(file, text) {

@@ -150,8 +150,9 @@ def test_the_transition_takes_the_tenant_lock_first(
     executed: list[tuple[str, Any]] = []
 
     def record(conn: object, cursor: object, statement: str, parameters: Any, *args: Any) -> None:
-        # Not the name gate's plain read (ZIF-131, tagged in app.auth.named): it takes no lock.
-        if "/* name gate */" not in statement:
+        # Not the name and place gates' plain reads (ZIF-131, ZIF-78; tagged in app.auth): they
+        # take no lock.
+        if "/* name gate */" not in statement and "/* place gate */" not in statement:
             executed.append((statement, parameters))
 
     event.listen(app_engine, "before_cursor_execute", record)
@@ -377,6 +378,8 @@ def test_the_queue_lists_only_live_pendings_soonest_first(
             starts_at=starts_at,
             ends_at=starts_at + timedelta(minutes=30),
             status="awaiting_payment",
+            payment_rule="choice",
+            payment_due_minor=2500,
             expires_at=datetime.now(UTC) + timedelta(minutes=30),
             source="booking_page",
         )
@@ -977,8 +980,9 @@ def test_cancelling_takes_the_tenant_lock_first(
     executed: list[tuple[str, Any]] = []
 
     def record(conn: object, cursor: object, statement: str, parameters: Any, *args: Any) -> None:
-        # Not the name gate's plain read (ZIF-131, tagged in app.auth.named): it takes no lock.
-        if "/* name gate */" not in statement:
+        # Not the name and place gates' plain reads (ZIF-131, ZIF-78; tagged in app.auth): they
+        # take no lock.
+        if "/* name gate */" not in statement and "/* place gate */" not in statement:
             executed.append((statement, parameters))
 
     event.listen(app_engine, "before_cursor_execute", record)

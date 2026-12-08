@@ -1,8 +1,8 @@
 import hashlib
-from typing import Literal
+from typing import Literal, Self
 from urllib.parse import urlsplit
 
-from pydantic import SecretStr
+from pydantic import SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -34,6 +34,10 @@ class WorkerSettings(DatabaseSettings):
 
     # Pinged after every successful loop, so a dead or stuck worker raises an alert. Unset in dev.
     healthcheck_url: str | None = None
+    # ZIF-235: an incident's evidence hold, a plain YYYY-MM-DD. Read as text and parsed by
+    # app.retention.parse_hold, never by pydantic (which reads `0` as 1970-01-01): no value stops
+    # the worker, and none turns the hold off silently.
+    retention_hold_until: str | None = None
 
 
 class LogSettings(Settings):
@@ -96,6 +100,62 @@ class SecondFactorSettings(Settings):
     totp_key: SecretStr = SecretStr("")
 
 
+class GoogleCalendarKeySettings(Settings):
+    """Cleanup can decrypt even when enrollment configuration is invalid."""
+
+    model_config = SettingsConfigDict(hide_input_in_errors=True)
+
+    google_calendar_keks: SecretStr = SecretStr("")
+    google_calendar_active_key_id: str = ""
+
+
+class GoogleCalendarSettings(GoogleCalendarKeySettings):
+    """Read lazily: absent or invalid Calendar configuration never prevents process startup."""
+
+    google_calendar_client_id: str = ""
+    google_calendar_client_secret: SecretStr = SecretStr("")
+    google_calendar_redirect_uri: str = ""
+    google_calendar_connect_enabled: bool = False
+    # Kept as text so a malformed budget cannot stop cleanup; the scheduler validates it lazily.
+    google_calendar_requests_per_minute: str = "60"
+
+    @property
+    def request_budget(self) -> int:
+        """Conservative cleanup budget even when configuration is malformed."""
+        value = self.google_calendar_requests_per_minute
+        if value.isascii() and value.isdecimal() and len(value) <= 6:
+            parsed = int(value)
+            if 1 <= parsed <= 100_000 and value == str(parsed):
+                return parsed
+        return 60
+
+    @property
+    def request_budget_valid(self) -> bool:
+        value = self.google_calendar_requests_per_minute
+        return value == str(self.request_budget)
+
+    @model_validator(mode="after")
+    def fixed_redirect(self) -> Self:
+        if self.google_calendar_redirect_uri:
+            origin = MailSettings().app_url.rstrip("/")
+            parts = urlsplit(origin)
+            if (
+                self.google_calendar_redirect_uri != origin + "/api/google-calendar/callback"
+                or parts.path
+                or parts.query
+                or parts.fragment
+                or parts.username
+                or parts.password
+                or not parts.hostname
+                or (
+                    parts.scheme != "https"
+                    and not (parts.scheme == "http" and parts.hostname in LOCAL_HOSTS)
+                )
+            ):
+                raise ValueError("calendar_redirect_invalid")
+        return self
+
+
 class RateLimitSettings(Settings):
     """Rate-limit keys (ZB-25): the pepper that makes the email and IP in a key an HMAC. Shorter
     than 32 characters counts as unset, as does the development key on a public ZIF_APP_URL, and
@@ -138,6 +198,35 @@ class StorageSettings(Settings):
         )
 
 
+class LedgerBucketSettings(Settings):
+    """The erasure ledger's bucket alone: what the API reads, so it never loads the ledger's key.
+    Unset outside localhost, erasure answers 503 erasure_unavailable (ledger.require)."""
+
+    erasure_ledger_bucket: str = ""
+
+
+class LedgerSettings(LedgerBucketSettings):
+    """The erasure ledger (ZIF-58): a record of every erasure kept outside the database, so a
+    restored backup can be erased again (python -m app.ledger). A dedicated bucket on the photo
+    store's endpoint, with a bucket lock and its own credentials: the worker's may read and write
+    objects (it looks before it writes), the operator's may only read them."""
+
+    s3_endpoint: str = ""
+    erasure_ledger_access_key_id: str = ""
+    # Resolved at runtime from a secret, never committed (as turnstile_secret).
+    erasure_ledger_secret_access_key: SecretStr = SecretStr("")
+
+    def configured(self) -> bool:
+        return all(
+            (
+                self.s3_endpoint,
+                self.erasure_ledger_bucket,
+                self.erasure_ledger_access_key_id,
+                self.erasure_ledger_secret_access_key.get_secret_value(),
+            )
+        )
+
+
 class StripeSettings(Settings):
     """Stripe Connect (ZIF-158). While any of the three is unset the API and worker log a WARNING at
     startup, owner routes answer 503 payments_unavailable, and every booking page books with no
@@ -147,6 +236,9 @@ class StripeSettings(Settings):
     stripe_secret_key: SecretStr = SecretStr("")
     # The Connect webhook endpoint's signing secret (whsec_...). API only.
     stripe_webhook_secret: SecretStr = SecretStr("")
+    # ZIF-79: the platform billing webhook endpoint's own signing secret (whsec_...), never the
+    # Connect one's. API only; unset, that endpoint answers 503.
+    stripe_billing_webhook_secret: SecretStr = SecretStr("")
     # Public by design (pk_...): served to the booking page in BookingPageOut.payment. API only.
     stripe_publishable_key: str = ""
 

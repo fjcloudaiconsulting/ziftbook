@@ -40,13 +40,13 @@ The downgrade drops the functions and the table (every account session ends), re
 SELECT on users and drops users.phone (stored phones are lost).
 
 Revision ID: 0057
-Revises: 0056
+Revises: 0068
 """
 
 from alembic import op
 
 revision = "0057"
-down_revision = "0056"
+down_revision = "0068"
 branch_labels = None
 depends_on = None
 
@@ -235,6 +235,9 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    # ZIF-284: lock first. A vacuum of users started after the GRANT below would wait for
+    # this transaction while its ALTER waits for the vacuum: a deadlock.
+    op.execute("LOCK TABLE users IN ACCESS EXCLUSIVE MODE")
     op.execute(f"REVOKE SELECT ({APP_USER_COLUMNS}) ON users FROM ziftbook_app")
     op.execute("GRANT SELECT ON users TO ziftbook_app")
     op.execute("ALTER TABLE users DROP COLUMN phone")

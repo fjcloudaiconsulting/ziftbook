@@ -9,6 +9,7 @@ import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta, timezone
 from email import message_from_string
+from string import Template
 from typing import Any
 
 import pytest
@@ -28,6 +29,7 @@ from tests.conftest import (
     People,
     add_membership,
     add_user,
+    confirm_contact_email,
     end_membership,
     fresh_email,
     jobs_as_the_worker,
@@ -440,6 +442,7 @@ def test_confirmed_mail_carries_an_ics_attachment_received_does_not(
     message = mail_for(confirmed_email)
     assert message["Text"].strip() != ""
     assert "The attached calendar file" in message["Text"]
+    assert message["Html"].startswith("<!doctype html>")  # ZIF-175: through the job, too
 
     received_id = make_pending(app, people.a, ready, starts_at=at("11:00"))
     received_email = _client_email(people.a, received_id)
@@ -669,6 +672,8 @@ def test_every_booking_template_renders_service_and_when() -> None:
         "old_time": "OLD-TIME-MARKER",
         "payment": "",
         "amount": "AMOUNT-MARKER",
+        "contact": "",
+        "with": "With Member",
     }
     for template in [*STATUS_FOR, "booking_request_team_member"]:  # ZIF-143's file variant
         for locale in LOCALES:
@@ -697,6 +702,8 @@ def test_exactly_the_message_templates_carry_the_clients_message() -> None:
         "page": "https://example.com/p",
         "payment": "",
         "amount": "AMOUNT",
+        "contact": "",
+        "with": "With Member",
     }
     carrying = set()
     for path in sorted(mail.TEMPLATES.glob("booking_*.txt")):
@@ -971,7 +978,10 @@ def test_a_linked_client_email_carries_a_fragment_token_that_hashes_into_booking
             default=str,
         )
     assert token not in outbox_blob
-    assert message["Form"]["o:tracking-clicks"] == "no"
+    assert (message["Form"]["o:tracking-clicks"], message["Form"]["o:tracking-opens"]) == (
+        "no",
+        "no",
+    )
 
 
 # fence (D1). A job already sent, run again, stores no second booking_links row: the token it
@@ -1293,9 +1303,133 @@ def test_the_payment_lines_say_checked_or_paid(
     assert "Paid online: €40.00." in sent["pay team"]
 
 
+@pytest.mark.parametrize("rule", ["deposit", "prepaid", "choice"])
+@pytest.mark.parametrize("currency,symbol", [("EUR", "€"), ("GBP", "£")])
+@pytest.mark.parametrize(
+    "locale,paid_client,paid_team,remaining",
+    [
+        ("en", "You paid {amount}.", "Paid online: {amount}.", "{amount} due at the appointment."),
+        (
+            "nl",
+            "Je hebt {amount} betaald.",
+            "Online betaald: {amount}.",
+            "{amount} te betalen bij de afspraak.",
+        ),
+        (
+            "pt",
+            "Você pagou {amount}.",
+            "Pago online: {amount}.",
+            "{amount} a pagar no dia do atendimento.",
+        ),
+    ],
+)
+def test_only_deposit_emails_show_the_snapshotted_remaining_amount(
+    people: People,
+    app: FastAPI,
+    owner: TestClient,
+    fake_stripe: Any,
+    migrate_engine: Engine,
+    rule: str,
+    currency: str,
+    symbol: str,
+    locale: str,
+    paid_client: str,
+    paid_team: str,
+    remaining: str,
+) -> None:
+    from tests.test_booking_payments_api import make_shop, place, sync
+
+    with migrate_engine.begin() as conn:
+        conn.execute(
+            text("UPDATE users SET locale = :locale WHERE id = :u"),
+            {"locale": locale, "u": people.both},
+        )
+    assert owner.put("/api/settings/currency", json={"currency": currency}).status_code == 200
+    service_id = make_shop(people, owner, fake_stripe, price=4001)
+    assert (
+        owner.patch(
+            f"/api/services/{service_id}",
+            json={"payment_rule": rule, "deposit_pct": 30 if rule == "deposit" else None},
+        ).status_code
+        == 200
+    )
+    client = new_client(app)
+    booking_id = place(app, people, service_id, payment="pay", client=client, locale=locale).json()[
+        "id"
+    ]
+    fake_stripe.confirm(fake_stripe.latest(booking_id))
+    assert sync(client, people, booking_id).json()["status"] == "pending"
+    # The queued emails must keep the booking's terms after the service changes.
+    assert (
+        owner.patch(
+            f"/api/services/{service_id}",
+            json={"payment_rule": "deposit", "deposit_pct": 50, "price": {"amount_minor": 9000}},
+        ).status_code
+        == 200
+    )
+
+    amount = "12.00" if rule == "deposit" else "40.01"
+    rest = "28.01"
+    if locale != "en":
+        amount = "\u00a0" + amount.replace(".", ",")
+        rest = "\u00a0" + rest.replace(".", ",")
+    rest_line = remaining.format(amount=symbol + rest)
+    for client_template, team_template in (
+        ("booking_received", "booking_request"),
+        ("booking_confirmed", "booking_new"),
+    ):
+        if client_template == "booking_confirmed":
+            assert patch(owner, booking_id, "confirmed").status_code == 200
+        run_send_booking(people.a, booking_id, client_template)
+        run_send_booking(people.a, booking_id, team_template, user_id=str(people.both))
+        for address, paid in (
+            (_client_email(people.a, booking_id), paid_client),
+            (email_of(people.both), paid_team),
+        ):
+            sent = sent_to(address)[0]
+            paid_line = paid.format(amount=symbol + amount)
+            expected = paid_line + ("\n" + rest_line if rule == "deposit" else "")
+            assert expected + "\n\n" in sent["Text"]
+            assert expected.replace("\n", "<br>") + "</p>" in sent["Html"]
+            assert (rest_line in sent["Text"]) is (rule == "deposit")
+            assert (rest_line in sent["Html"]) is (rule == "deposit")
+
+
+@pytest.mark.parametrize("currency,price", [("EUR", 50), ("GBP", 30)])
+def test_a_deposit_paid_in_full_has_no_remaining_line(
+    people: People,
+    app: FastAPI,
+    owner: TestClient,
+    fake_stripe: Any,
+    currency: str,
+    price: int,
+) -> None:
+    from tests.test_booking_payments_api import make_shop, place, sync
+
+    assert owner.put("/api/settings/currency", json={"currency": currency}).status_code == 200
+    service_id = make_shop(people, owner, fake_stripe, price=price)
+    changed = owner.patch(
+        f"/api/services/{service_id}", json={"payment_rule": "deposit", "deposit_pct": 30}
+    )
+    assert changed.status_code == 200
+    client = new_client(app)
+    booking_id = place(app, people, service_id, payment="pay", client=client).json()["id"]
+    fake_stripe.confirm(fake_stripe.latest(booking_id))
+    assert sync(client, people, booking_id).json()["status"] == "pending"
+
+    for template, team, locale in (
+        ("booking_received", False, "en"),
+        ("booking_request", True, "nl"),
+    ):
+        with tenant_context(people.a) as session:
+            line = mail.payment_line(session, template, booking_id, "pending", locale, team)
+        assert line == mail._line("team_paid" if team else "paid", locale, price, currency)
+
+
 # ZIF-158 B3 review 9. fence. The expected strings are Node's Intl.NumberFormat(locale, {style:
-# "currency", currency}).format(minor / 100), the frontend's formatMoney (frontend/lib/money.ts),
-# run in node:24-alpine. Kills: no digit grouping; a plain space or a "$" where Intl has "US$".
+# "currency", currency, currencyDisplay: "narrowSymbol"}).format(minor / 100), the frontend's
+# formatMoney (frontend/lib/money.ts), run in node:24-alpine. Kills: no digit grouping; a plain
+# space; ZIF-102 ruling 2: "US$" where every reader is shown "$".
 NB = " "
 INTL = {
     ("en", "EUR"): ("€40.00", "€1,234.56"),
@@ -1303,10 +1437,14 @@ INTL = {
     ("en", "USD"): ("$40.00", "$1,234.56"),
     ("nl", "EUR"): (f"€{NB}40,00", f"€{NB}1.234,56"),
     ("nl", "GBP"): (f"£{NB}40,00", f"£{NB}1.234,56"),
-    ("nl", "USD"): (f"US${NB}40,00", f"US${NB}1.234,56"),
+    ("nl", "USD"): (f"${NB}40,00", f"${NB}1.234,56"),
     ("pt", "EUR"): (f"€{NB}40,00", f"€{NB}1.234,56"),
     ("pt", "GBP"): (f"£{NB}40,00", f"£{NB}1.234,56"),
-    ("pt", "USD"): (f"US${NB}40,00", f"US${NB}1.234,56"),
+    ("pt", "USD"): (f"${NB}40,00", f"${NB}1.234,56"),
+    # ZIF-102: BRL is a currency a business can hold. Kills: SYMBOLS without it ("40,00 BRL").
+    ("en", "BRL"): ("R$40.00", "R$1,234.56"),
+    ("nl", "BRL"): (f"R${NB}40,00", f"R${NB}1.234,56"),
+    ("pt", "BRL"): (f"R${NB}40,00", f"R${NB}1.234,56"),
 }
 
 
@@ -1353,8 +1491,10 @@ CONTACT = " Shop@Example.COM "  # as typed: the header must carry the normalised
 REPLY_TO = "shop@example.com"
 
 
-def set_contact(owner: TestClient) -> None:
+def set_contact(owner: TestClient, tenant_id: uuid.UUID) -> None:
+    """Typed as an owner would, then confirmed as its link would (ZIF-232)."""
     assert put_settings(owner, {"contact_email": CONTACT}).status_code == 200
+    confirm_contact_email(tenant_id, REPLY_TO)
 
 
 def sent_newest(
@@ -1383,7 +1523,7 @@ def test_emails_with_a_manage_link_never_get_a_reply_to(
     people: People, app: FastAPI, ready: str
 ) -> None:
     owner = signed_in(app, people.a, people.both)
-    set_contact(owner)
+    set_contact(owner, people.a)
     booking_id = make_pending(app, people.a, ready)
     received = sent_newest(people.a, booking_id, "booking_received")
     assert patch(owner, booking_id, "confirmed").status_code == 200
@@ -1410,7 +1550,7 @@ def test_emails_without_a_manage_link_reply_to_the_contact_email(
     people: People, app: FastAPI, ready: str
 ) -> None:
     owner = signed_in(app, people.a, people.both)
-    set_contact(owner)
+    set_contact(owner, people.a)
     declined_id = make_pending(app, people.a, ready)
     assert patch(owner, declined_id, "declined").status_code == 200
     cancelled_id = confirmed_booking(app, people, ready)
@@ -1434,7 +1574,7 @@ def test_emails_without_a_manage_link_reply_to_the_contact_email(
 # email). Kills keying on token is None alone: staff emails mint no token either.
 def test_staff_emails_never_get_a_reply_to(people: People, app: FastAPI, ready: str) -> None:
     owner = signed_in(app, people.a, people.both)
-    set_contact(owner)
+    set_contact(owner, people.a)
     pending_id = make_pending(app, people.a, ready)
     confirmed_id = confirmed_booking(app, people, ready, "11:00")
     with tenant_context(people.a) as session:
@@ -1466,6 +1606,23 @@ def test_without_a_contact_email_there_is_no_reply_to(
     sent = sent_newest(people.a, booking_id, "booking_cancelled")
 
     assert not has_reply_to(sent)
+
+
+# ZIF-232 F2.4 FENCE: an address waiting for its confirmation is no Reply-To; the one in effect
+# stays until the new one is confirmed. Kills a mailer that reads the typed address.
+def test_a_waiting_address_is_no_reply_to(people: People, app: FastAPI, ready: str) -> None:
+    owner = signed_in(app, people.a, people.both)
+    assert put_settings(owner, {"contact_email": "waiting@example.com"}).status_code == 200
+    first = confirmed_booking(app, people, ready)
+    assert patch(owner, first, "cancelled_by_merchant").status_code == 200
+    assert not has_reply_to(sent_newest(people.a, first, "booking_cancelled"))
+
+    confirm_contact_email(people.a, REPLY_TO)
+    assert put_settings(owner, {"contact_email": "next@example.com"}).status_code == 200
+    second = confirmed_booking(app, people, ready, "11:00")
+    assert patch(owner, second, "cancelled_by_merchant").status_code == 200
+
+    assert sent_newest(people.a, second, "booking_cancelled")["Headers"]["Reply-To"] == [REPLY_TO]
 
 
 # ZB-03: client-facing booking email is capped per business (at enqueue) and per address (at send).
@@ -1716,7 +1873,7 @@ def test_the_flood_alert_mails_every_owner_in_their_language_and_names_no_client
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     second_owner = add_worker(migrate_engine, people.a, role="owner", locale="pt")
-    set_contact(signed_in(app, people.a, people.both))
+    set_contact(signed_in(app, people.a, people.both), people.a)
     monkeypatch.setattr(bookings, "UNPROVEN_PER_BUSINESS_HOUR", 0)
     guest_email = fresh_email()
     calendar = MailSettings().app_url.rstrip("/")
@@ -1755,3 +1912,90 @@ def test_a_flood_alert_for_someone_not_an_owner_sends_nothing(people: People, wh
     )
 
     assert subjects_sent_to(email_of(user_id)) == []
+
+
+# ZIF-175 fence: the client's card and the team's say who the booking is with, as the client's
+# booking page does ("With {name}", else "With a member of the team"). Kills: the line missing on
+# either card, and the fallback missing (a bare "With").
+@pytest.mark.parametrize(
+    ("name", "said"), [("Ana", "With Ana"), (None, "With a member of the team")]
+)
+def test_the_booking_card_says_who_the_booking_is_with(
+    people: People, app: FastAPI, ready: str, name: str | None, said: str
+) -> None:
+    booking_id = make_pending(app, people.a, ready)
+    assert patch(signed_in(app, people.a, people.both), booking_id, "confirmed").status_code == 200
+    with tenant_context(people.a) as session:
+        session.execute(
+            text("UPDATE bookings SET worker_display_name = :n WHERE id = :id"),
+            {"n": name, "id": booking_id},
+        )
+
+    run_send_booking(people.a, booking_id, "booking_confirmed")
+
+    sent = mail_for(_client_email(people.a, booking_id))
+    assert said + "\n" in sent["Text"]
+    assert said in sent["Html"]
+
+    run_send_booking(people.a, booking_id, "booking_new", user_id=str(people.both))
+
+    sent = mail_for(email_of(people.both))  # in the member's own language
+    said_in = [Template(n).substitute(name=name) if name else t for n, t in mail.WITH.values()]
+    assert any(s + "\n" in sent["Text"] and s in sent["Html"] for s in said_in)
+
+
+# ZIF-175 fence: an opening sentence must be true on every path that sends it. booking_new goes to
+# every owner and the worker for an online booking, to the worker for a booking a colleague made in
+# the console, and to the new worker when a booking moves to them; booking_moved_team also goes out
+# when only the member changed; booking_cancelled says nothing about why. Kills "$client booked
+# with you", "moved to a new time" and "had to cancel" coming back.
+# shortcut: only the templates whose openings were ever path-dependent; add one when a template
+# gains a send path that makes its opening untrue.
+OPENINGS = {
+    "booking_new": {
+        "en": "The booking for Sofia is confirmed.",
+        "nl": "De boeking voor Sofia is bevestigd.",
+        "pt": "O agendamento de Sofia está confirmado.",
+    },
+    "booking_moved_team": {
+        "en": "This booking was moved.",
+        "nl": "Deze afspraak is verzet.",
+        "pt": "Este agendamento foi remarcado.",
+    },
+    "booking_cancelled": {
+        "en": "We're sorry to tell you that Studio has cancelled your booking.",
+        "nl": "Het spijt ons: Studio heeft je boeking geannuleerd.",
+        "pt": "Sentimos muito: Studio cancelou seu agendamento.",
+    },
+    "booking_client_rescheduled": {
+        "en": "Sofia moved their booking.",
+        "nl": "Sofia heeft de afspraak verzet.",
+        "pt": "Sofia remarcou o agendamento.",
+    },
+    "booking_cancelled_by_client": {
+        "en": "As you asked, your booking at Studio is cancelled.",
+        "nl": "Zoals je vroeg, is je boeking bij Studio geannuleerd.",
+        "pt": "Conforme você pediu, seu agendamento em Studio foi cancelado.",
+    },
+}
+
+
+@pytest.mark.parametrize("template", OPENINGS)
+def test_the_opening_sentence_holds_on_every_path_that_sends_it(template: str) -> None:
+    values = {
+        "business": "Studio",
+        "client": "Sofia",
+        "service": "SVC",
+        "date": "DATE",
+        "time": "TIME",
+        "zone": "ZONE",
+        "old_date": "OLD-DATE",
+        "old_time": "OLD-TIME",
+        "message": "",
+        "payment": "",
+        "with": "With Ana",
+        "link": "https://app.test/en",
+    }
+    for locale, opening in OPENINGS[template].items():
+        _, body = mail.render(template, locale, values)
+        assert body.split("\n\n")[1] == opening, (template, locale)

@@ -5,13 +5,16 @@
 // No TZ is pinned here on purpose: the suite must pass in whatever zone the runner is in
 // (`TZ=America/New_York node --test tests/calendar.test.mjs`, `TZ=Asia/Tokyo ...`).
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { describe, test } from "node:test";
 
-import { actionsFor, bookingHref, closedDay, closedDetail, isPaid, isWaiting, mayDecline, spanTimes, telHref, daySlices, dayWindow, historyLabel, paymentFact, hourRange, hrefFor, lanes, monToSun, nowTop, parseView, switchDate, visibleDays, weekStart, weekdayOf, whenParts } from "../lib/calendar.ts";
+import { actionsFor, bookingHref, bookingMeta, closedDay, closedDetail, isPaid, isWaiting, mayDecline, spanTimes, telHref, daySlices, dayWindow, historyLabel, paymentFact, hourRange, hrefFor, intervalEnd, intervalShown, lanes, agendaWindows, mergeWeeks, moveDate, nowTop, parseView, toneOf, visibleDays, weekStart, weekdayOf, whenParts } from "../lib/calendar.ts";
 import { formatMoney } from "../lib/money.ts";
 
 const AMS = "Europe/Amsterdam";
 const at = (iso) => new Date(iso).getTime();
+
+const workerPlan = { values: { worker_permissions: true } };
 
 describe("weekStart (F1)", () => {
   test("a Sunday belongs to the week that began the Monday before", () => {
@@ -138,42 +141,42 @@ describe("actionsFor (F7)", () => {
   const now = new Date("2026-09-30T12:00:00Z");
   const base = { expired: false, starts_at: "2026-09-30T10:00:00Z" };
   test("a lapsed pending hold offers nothing", () => {
-    assert.deepEqual(actionsFor({ ...base, status: "pending", expired: true }, "owner", now, false), []);
+    assert.deepEqual(actionsFor({ ...base, status: "pending", expired: true }, "owner", now, false, workerPlan), []);
   });
   // ZIF-143 fence. Kills: ignoring the setting (worker off gets buttons), ignoring the role (owner off gets none).
   test("a live pending offers accept and decline to whoever may answer it", () => {
-    assert.deepEqual(actionsFor({ ...base, status: "pending" }, "owner", now, false), ["accept", "decline"]);
-    assert.deepEqual(actionsFor({ ...base, status: "pending" }, "worker", now, true), ["accept", "decline"]);
-    assert.deepEqual(actionsFor({ ...base, status: "pending" }, "worker", now, false), []);
+    assert.deepEqual(actionsFor({ ...base, status: "pending" }, "owner", now, false, workerPlan), ["accept", "decline"]);
+    assert.deepEqual(actionsFor({ ...base, status: "pending" }, "worker", now, true, workerPlan), ["accept", "decline"]);
+    assert.deepEqual(actionsFor({ ...base, status: "pending" }, "worker", now, false, workerPlan), []);
   });
   test("confirmed: completed and no-show open at the start, not a minute before", () => {
-    assert.deepEqual(actionsFor({ ...base, status: "confirmed", starts_at: "2026-09-30T12:00:00Z" }, "owner", now, false), ["completed", "no_show", "reschedule", "cancel"]);
-    assert.deepEqual(actionsFor({ ...base, status: "confirmed", starts_at: "2026-09-30T12:01:00Z" }, "owner", now, false), ["reschedule", "cancel"]);
+    assert.deepEqual(actionsFor({ ...base, status: "confirmed", starts_at: "2026-09-30T12:00:00Z" }, "owner", now, false, workerPlan), ["completed", "no_show", "reschedule", "cancel"]);
+    assert.deepEqual(actionsFor({ ...base, status: "confirmed", starts_at: "2026-09-30T12:01:00Z" }, "owner", now, false, workerPlan), ["reschedule", "cancel"]);
   });
   test("only a confirmed booking can be rescheduled (a pending one is accepted first, D7)", () => {
     for (const status of ["pending", "completed", "no_show", "awaiting_payment"]) {
-      assert.ok(!actionsFor({ ...base, status }, "owner", now, false).includes("reschedule"), status);
+      assert.ok(!actionsFor({ ...base, status }, "owner", now, false, workerPlan).includes("reschedule"), status);
     }
   });
   // ZB-02 fence. Kills: a worker offered a cancel that ends in a refund.
   test("a worker is offered no cancel on a started or paid booking, but on a future unpaid one", () => {
     const future = { ...base, status: "confirmed", starts_at: "2026-10-01T10:00:00Z" };
-    assert.ok(!actionsFor({ ...base, status: "confirmed" }, "worker", now, false).includes("cancel"));
-    assert.ok(!actionsFor({ ...future, payment: { status: "paid" } }, "worker", now, false).includes("cancel"));
-    assert.deepEqual(actionsFor(future, "worker", now, false), ["reschedule", "cancel"]);
-    assert.deepEqual(actionsFor({ ...future, payment: { status: "checked" } }, "worker", now, false), ["reschedule", "cancel"]);
-    assert.ok(actionsFor({ ...future, payment: { status: "paid" } }, "owner", now, false).includes("cancel"));
-    assert.ok(actionsFor({ ...base, status: "confirmed" }, "owner", now, false).includes("cancel"));
+    assert.ok(!actionsFor({ ...base, status: "confirmed" }, "worker", now, false, workerPlan).includes("cancel"));
+    assert.ok(!actionsFor({ ...future, payment: { status: "paid" } }, "worker", now, false, workerPlan).includes("cancel"));
+    assert.deepEqual(actionsFor(future, "worker", now, false, workerPlan), ["reschedule", "cancel"]);
+    assert.deepEqual(actionsFor({ ...future, payment: { status: "checked" } }, "worker", now, false, workerPlan), ["reschedule", "cancel"]);
+    assert.ok(actionsFor({ ...future, payment: { status: "paid" } }, "owner", now, false, workerPlan).includes("cancel"));
+    assert.ok(actionsFor({ ...base, status: "confirmed" }, "owner", now, false, workerPlan).includes("cancel"));
   });
   // ZB-02 fence, declines. Kills: a worker offered a decline that refunds a paid request; a check that also takes
   // the decline from an owner, from an unpaid request, or from one whose time has started.
   test("a worker who may answer is offered no decline on a paid request, but on an unpaid one, started or not", () => {
     const future = { ...base, status: "pending", starts_at: "2026-10-01T10:00:00Z" };
-    assert.deepEqual(actionsFor({ ...future, payment: { status: "paid" } }, "worker", now, true), ["accept"]);
-    assert.deepEqual(actionsFor({ ...base, status: "pending", payment: { status: "paid" } }, "worker", now, true), ["accept"]);
-    assert.deepEqual(actionsFor({ ...future, payment: { status: "checked" } }, "worker", now, true), ["accept", "decline"]);
-    assert.deepEqual(actionsFor({ ...base, status: "pending", payment: null }, "worker", now, true), ["accept", "decline"]);
-    assert.deepEqual(actionsFor({ ...future, payment: { status: "paid" } }, "owner", now, false), ["accept", "decline"]);
+    assert.deepEqual(actionsFor({ ...future, payment: { status: "paid" } }, "worker", now, true, workerPlan), ["accept"]);
+    assert.deepEqual(actionsFor({ ...base, status: "pending", payment: { status: "paid" } }, "worker", now, true, workerPlan), ["accept"]);
+    assert.deepEqual(actionsFor({ ...future, payment: { status: "checked" } }, "worker", now, true, workerPlan), ["accept", "decline"]);
+    assert.deepEqual(actionsFor({ ...base, status: "pending", payment: null }, "worker", now, true, workerPlan), ["accept", "decline"]);
+    assert.deepEqual(actionsFor({ ...future, payment: { status: "paid" } }, "owner", now, false, workerPlan), ["accept", "decline"]);
   });
   // The Today queue asks the same question of a queue row.
   test("mayDecline: a paid request is the owner's to decline", () => {
@@ -186,12 +189,12 @@ describe("actionsFor (F7)", () => {
     assert.equal(isPaid(undefined), false);
   });
   test("completed is the owner's to undo, a worker gets nothing", () => {
-    assert.deepEqual(actionsFor({ ...base, status: "completed" }, "worker", now, false), []);
-    assert.deepEqual(actionsFor({ ...base, status: "completed" }, "owner", now, false), ["restore", "no_show", "cancel"]);
+    assert.deepEqual(actionsFor({ ...base, status: "completed" }, "worker", now, false, workerPlan), []);
+    assert.deepEqual(actionsFor({ ...base, status: "completed" }, "owner", now, false, workerPlan), ["restore", "no_show", "cancel"]);
   });
   test("no-show and awaiting payment offer nothing", () => {
-    assert.deepEqual(actionsFor({ ...base, status: "no_show" }, "owner", now, false), []);
-    assert.deepEqual(actionsFor({ ...base, status: "awaiting_payment" }, "owner", now, false), []);
+    assert.deepEqual(actionsFor({ ...base, status: "no_show" }, "owner", now, false, workerPlan), []);
+    assert.deepEqual(actionsFor({ ...base, status: "awaiting_payment" }, "owner", now, false, workerPlan), []);
   });
 });
 
@@ -271,6 +274,18 @@ describe("payment events and the payment fact (ZIF-158)", () => {
     assert.equal(paymentFact(pay({ kind: "check", status: "checked", amount_minor: 0 }), "en").key, "paymentChecked");
     assert.equal(paymentFact(null, "en"), null);
     assert.equal(paymentFact(pay({ status: "open" }), "en"), null);
+  });
+
+  test("fence: a payment below the booking's price is a deposit, with the rest due at the appointment (ZIF-62)", () => {
+    // ZIF-62 fence. Kills: a deposit worded "Paid €10.50 online" (the merchant would not collect the rest),
+    // and a full payment or a refunded deposit worded as a deposit.
+    const price = { amount_minor: 3500, currency: "EUR" };
+    assert.deepEqual(paymentFact(pay({ amount_minor: 1050 }), "en", price), {
+      key: "paymentDeposit", params: { amount: formatMoney(1050, "EUR", "en"), due: formatMoney(2450, "EUR", "en") }, failed: false,
+    });
+    assert.equal(paymentFact(pay(), "en", price).key, "paymentPaid");
+    assert.equal(paymentFact(pay({ amount_minor: 1050, refunded_minor: 1050 }), "en", price).key, "paymentRefunded");
+    assert.equal(paymentFact(pay({ amount_minor: 1050, refund_failed: true }), "en", price).key, "paymentRefundFailed");
   });
 
   test("guard: amounts are formatted by formatMoney in the page's locale", () => {
@@ -511,50 +526,60 @@ describe("historyLabel in a +14 zone", () => {
   });
 });
 
-describe("seven days and Mon-Sun (ZIF-143)", () => {
-  const TODAY = "2026-10-07"; // a Wednesday
+describe("Day, Week and Month (ZIF-294)", () => {
+  const TODAY = "2026-10-07";
   const parse = (query, remembered) => parseView(new URLSearchParams(query), TODAY, "owner", "me", null, remembered);
-  test("7 days start on the shown date, Mon-Sun on its Monday (F1)", () => {
-    assert.deepEqual(visibleDays("days", TODAY), ["2026-10-07", "2026-10-08", "2026-10-09", "2026-10-10", "2026-10-11", "2026-10-12", "2026-10-13"]);
+  test("Week contains the chosen date, Monday through Sunday, including a year boundary", () => {
+    assert.deepEqual(visibleDays("week", "2027-01-03"), ["2026-12-28", "2026-12-29", "2026-12-30", "2026-12-31", "2027-01-01", "2027-01-02", "2027-01-03"]);
     assert.equal(visibleDays("week", TODAY)[0], "2026-10-05");
+    assert.deepEqual(visibleDays("day", TODAY), [TODAY]);
   });
-  test("the URL names the view; old week links stay Mon-Sun (F2)", () => {
-    assert.equal(parse("view=days").view, "days");
-    assert.equal(parse("view=week").view, "week");
-    assert.equal(parse("view=day", "days").view, "day");
-    assert.equal(parse("view=week", "days").view, "week");
-    assert.equal(parse("view=year", "days").view, "day");
-  });
-  test("with no view in the URL the remembered one opens, else the day (F2)", () => {
-    assert.equal(parse("", "days").view, "days");
-    assert.equal(parse("date=2026-10-01", "week").view, "week");
-    assert.equal(parse("", "year").view, "day");
-    assert.equal(parse("", null).view, "day");
+  test("legacy URL and remembered days map to Week; URL wins over storage", () => {
+    assert.equal(parse("view=days").view, "week");
+    assert.equal(parse("", "days").view, "week");
+    assert.equal(parse("view=month", "days").view, "month");
+    assert.equal(parse("view=day", "month").view, "day");
+    assert.equal(parse("", "month").view, "month");
+    assert.equal(parse("view=year", "month").view, "day");
     assert.equal(parse("").view, "day");
+    assert.equal(new URL(hrefFor({ view: "days", date: TODAY, member: "all" }, {}), "http://x").searchParams.get("view"), "week");
   });
-  test("Mon-Sun to 7 days starts at today inside that week, else at its Monday (F3)", () => {
-    assert.equal(switchDate("week", "days", "2026-10-05", TODAY), TODAY);
-    assert.equal(switchDate("week", "days", "2026-10-09", TODAY), TODAY);
-    assert.equal(switchDate("week", "days", "2026-10-11", TODAY), TODAY);
-    assert.equal(switchDate("week", "days", "2026-10-15", TODAY), "2026-10-12");
-    assert.equal(switchDate("week", "days", "2026-09-30", TODAY), "2026-09-28");
+  test("Month covers whole Monday-first weeks, with five rows minimum or six when needed", () => {
+    for (const [date, first, last, count] of [
+      ["2026-11-23", "2026-10-26", "2026-12-06", 42],
+      ["2026-10-07", "2026-09-28", "2026-11-01", 35],
+      ["2027-02-28", "2027-02-01", "2027-03-07", 35],
+      ["2028-02-29", "2028-01-31", "2028-03-05", 35],
+    ]) {
+      const days = visibleDays("month", date);
+      assert.deepEqual([days[0], days.at(-1), days.length], [first, last, count]);
+      assert.equal(weekdayOf(days[0]), 1);
+      assert.equal(weekdayOf(days.at(-1)), 7);
+      assert.ok(days.includes(date));
+    }
   });
-  test("every other switch keeps the shown date", () => {
-    assert.equal(switchDate("days", "week", "2026-10-09", TODAY), "2026-10-09");
-    assert.equal(switchDate("day", "days", "2026-10-09", TODAY), "2026-10-09");
-    assert.equal(switchDate("week", "day", "2026-10-09", TODAY), "2026-10-09");
-    assert.equal(switchDate("days", "days", "2026-10-09", TODAY), "2026-10-09");
+  test("previous and next move by the selected unit without month-end overflow; Today resets every view", () => {
+    assert.equal(moveDate("day", "2026-12-31", 1, TODAY), "2027-01-01");
+    assert.equal(moveDate("week", "2026-12-31", 1, TODAY), "2027-01-07");
+    assert.equal(moveDate("week", "2026-12-31", -1, TODAY), "2026-12-24");
+    assert.equal(moveDate("month", "2026-01-31", 1, TODAY), "2026-02-01");
+    assert.equal(moveDate("month", "2026-01-31", -1, TODAY), "2025-12-01");
+    assert.equal(moveDate("month", "2026-12-31", 1, TODAY), "2027-01-01");
+    for (const view of ["day", "week", "month"]) assert.equal(moveDate(view, "2025-12-31", 0, TODAY), TODAY);
   });
-  test("Mon-Sun is named by Intl in each language, without abbreviation dots", () => {
-    const label = (locale) => monToSun(new Intl.DateTimeFormat(locale, { weekday: "short", timeZone: "UTC" }));
-    assert.equal(label("en-GB"), "Mon–Sun");
-    assert.equal(label("nl"), "ma–zo");
-    assert.equal(label("pt"), "seg–dom");
+  test("month requests cover all visible days without gaps and stay below eight elapsed days at both DST changes", () => {
+    for (const [date, lengths] of [["2026-03-29", [168, 168, 168, 168, 167, 168]], ["2026-10-25", [168, 168, 168, 169, 168]]]) {
+      const days = visibleDays("month", date);
+      const windows = agendaWindows(days, AMS);
+      assert.deepEqual(windows.map((w) => (at(w.to) - at(w.from)) / 3_600_000), lengths);
+      assert.equal(windows[0].from, dayWindow(days[0], AMS, days.length).from);
+      assert.equal(windows.at(-1).to, dayWindow(days[0], AMS, days.length).to);
+      for (let i = 1; i < windows.length; i++) assert.equal(windows[i].from, windows[i - 1].to);
+    }
+    assert.deepEqual(agendaWindows([TODAY], AMS), [dayWindow(TODAY, AMS, 1)]);
   });
-  test("links carry the 7-day view", () => {
-    const query = (href) => Object.fromEntries(new URL(href, "http://x").searchParams);
-    assert.equal(query(hrefFor({ view: "days", date: TODAY, member: "all" }, {})).view, "days");
-    assert.equal(query(hrefFor({ view: "days", date: TODAY, member: "all" }, { view: "week" })).view, "week");
+  test("cross-week bookings and blocks are merged once by ID", () => {
+    assert.deepEqual(mergeWeeks([[{ id: "a" }, { id: "cross" }], [{ id: "cross" }, { id: "b" }], []]), [{ id: "a" }, { id: "cross" }, { id: "b" }]);
   });
 });
 
@@ -570,4 +595,98 @@ describe("bookingHref (ZIF-130)", () => {
       `/calendar?view=day&date=2026-10-10&member=m1&booking=${id}`,
     );
   });
+});
+
+// ZIF-174 fence. Kills: the interval drawn from the padded end (a short booking's tail too long), an
+// interval spilling past the day's end, an interval left out of packing (a booking placed inside it drawn
+// over its tail) or out of the hour range (clipped at closing), the padded end widening the hours, a missing
+// field drawing NaN, and a status tone that greys or yellows a confirmed booking or greens an unknown one.
+describe("the interval after a booking, and its status tone (ZIF-174)", () => {
+  const sliceOf = (startISO, minutes) => daySlices({ start: at(startISO), end: at(startISO) + minutes * 60_000 }, ["2026-09-30"], AMS)[0];
+
+  test("the interval ends its minutes after the booking's real end", () => {
+    assert.equal(intervalEnd(sliceOf("2026-09-30T08:00:00Z", 60), 15), 675); // 10:00-11:00 Amsterdam, free at 11:15
+  });
+  test("a short booking's interval counts from its real end, not its drawn one", () => {
+    const slice = sliceOf("2026-09-30T08:00:00Z", 15); // drawn 23 minutes tall
+    assert.equal(slice.end - slice.start, 23);
+    assert.equal(intervalEnd(slice, 6), 621, "inside the drawn block: no tail to draw");
+    assert.equal(intervalEnd(slice, 15) - slice.end, 7, "the tail is what sticks out below the block");
+  });
+  test("the interval stops at the day's end, and a booking over midnight adds none to its first day", () => {
+    assert.equal(intervalEnd(sliceOf("2026-09-30T21:00:00Z", 50), 30), 1440); // 23:00-23:50 + 30
+    const [first] = daySlices({ start: at("2026-09-30T21:00:00Z"), end: at("2026-09-30T23:00:00Z") }, ["2026-09-30", "2026-10-01"], AMS);
+    assert.equal(intervalEnd(first, 30), 1440);
+  });
+  test("a booking placed inside another's interval sits beside it; one after the interval is full width", () => {
+    const a = sliceOf("2026-09-30T08:00:00Z", 60);
+    const extent = (slice, minutes) => ({ start: slice.start, end: Math.max(slice.end, intervalEnd(slice, minutes)) });
+    const inside = sliceOf("2026-09-30T09:00:00Z", 30); // 11:00, inside 11:00-11:15
+    const after = sliceOf("2026-09-30T09:15:00Z", 30); // 11:15
+    assert.deepEqual(lanes([extent(a, 15), extent(inside, 0)]), [
+      { lane: 0, of: 2 },
+      { lane: 1, of: 2 },
+    ]);
+    assert.deepEqual(lanes([extent(a, 15), extent(after, 0)]), [
+      { lane: 0, of: 1 },
+      { lane: 0, of: 1 },
+    ]);
+  });
+  test("a booking ending at closing widens the hours to show its interval", () => {
+    const open = [{ weekday: 3, starts_at: "09:00", ends_at: "18:00" }];
+    const slice = sliceOf("2026-09-30T15:00:00Z", 60); // 17:00-18:00
+    assert.equal(hourRange(open, [3], [{ start: slice.start, end: intervalEnd(slice, 15) }]).to, 19);
+  });
+  test("a short booking at closing adds no hour for its padding, only for a real gap", () => {
+    const open = [{ weekday: 3, starts_at: "09:00", ends_at: "18:00" }];
+    const slice = sliceOf("2026-09-30T15:45:00Z", 15); // 17:45-18:00, drawn to 18:08
+    assert.equal(hourRange(open, [3], [{ start: slice.start, end: intervalEnd(slice, 0) }]).to, 18);
+    assert.equal(hourRange(open, [3], [{ start: slice.start, end: intervalEnd(slice, 15) }]).to, 19);
+  });
+  test("no gap, or an answer without the field, draws no tail and never NaN", () => {
+    const slice = sliceOf("2026-09-30T08:00:00Z", 60);
+    for (const minutes of [0, null, undefined]) assert.equal(intervalEnd(slice, minutes), slice.realEnd, String(minutes));
+  });
+  test("confirmed is its own tone, pending waits, completed and no-show are done, anything else is neutral", () => {
+    assert.deepEqual(
+      ["confirmed", "pending", "completed", "no_show", "awaiting_payment", "something_new"].map(toneOf),
+      ["confirmed", "waiting", "done", "done", "neutral", "neutral"],
+    );
+  });
+});
+
+// ZIF-288 fence. Kills: Today's list leaving out the gap the calendar's phone list shows (or building its
+// own line that drifts from it), a gap named on a no-show's 0, the drawn tail and its "+N min gap" name
+// following different rules, and the worker shown to a worker or the walk-in word on an online booking.
+describe("a booking row's second line, shared by the calendar's phone list and Today (ZIF-288)", () => {
+  const words = { worker: (name) => `With ${name ?? "?"}`, walkIn: "walk-in", interval: (n) => `+${n} min gap` };
+  const booking = { worker_display_name: "Ada", source: "merchant", buffer_minutes: 15 };
+
+  test("the owner sees worker, walk-in and gap, in that order", () => {
+    assert.deepEqual(bookingMeta(booking, true, words), ["With Ada", "walk-in", "+15 min gap"]);
+  });
+  test("a worker's own row leaves out the worker; an online booking has no walk-in word", () => {
+    assert.deepEqual(bookingMeta({ ...booking, source: "client" }, false, words), ["+15 min gap"]);
+  });
+  test("no gap, or a no-show's 0, names none, and the drawn tail agrees", () => {
+    const slice = daySlices({ start: at("2026-09-30T08:00:00Z"), end: at("2026-09-30T09:00:00Z") }, ["2026-09-30"], AMS)[0];
+    for (const minutes of [0, null, undefined, -5]) {
+      assert.equal(intervalShown(minutes), null, String(minutes));
+      assert.equal(intervalEnd(slice, minutes), slice.realEnd, String(minutes));
+    }
+    assert.deepEqual(bookingMeta({ ...booking, buffer_minutes: 0 }, true, words), ["With Ada", "walk-in"]);
+  });
+  test("both lists build their line with it", () => {
+    for (const page of ["today.tsx", "calendar/calendar.tsx"]) {
+      assert.match(readFileSync(new URL(`../app/[locale]/(console)/${page}`, import.meta.url), "utf8"), /\bbookingMeta\(booking, isOwner,/, page);
+    }
+  });
+});
+
+test("a worker cannot answer a request when the plan lacks worker permissions (ZIF-298)", () => {
+  const detail = { status: "pending", expired: false, starts_at: "2026-09-30T12:00:00Z" };
+  for (const entitlements of [null, { values: { worker_permissions: false } }]) {
+    assert.deepEqual(actionsFor(detail, "worker", new Date(detail.starts_at), true, entitlements), []);
+    assert.deepEqual(actionsFor(detail, "owner", new Date(detail.starts_at), false, entitlements), ["accept", "decline"]);
+  }
 });

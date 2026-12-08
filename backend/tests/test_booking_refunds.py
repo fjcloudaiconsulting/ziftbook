@@ -20,12 +20,14 @@ from app.jobs import Job
 from app.main import create_app
 from tests.conftest import (
     People,
+    confirm_contact_email,
     member_id,
     new_client,
     points,
     put_settings,
     save_setting,
     signed_in,
+    suspend,
 )
 from tests.stripe_fake import FakeGateway
 from tests.test_availability_api import assign, weekdays
@@ -46,6 +48,7 @@ from tests.test_booking_payments_api import (
     place,
     resume,
     run,
+    settle_keys,
     status_of,
     sync,
     webhook,
@@ -301,7 +304,7 @@ def test_a_payment_after_the_time_ran_out_is_refunded_in_full(
     migrate_engine: Engine,
 ) -> None:
     # ZIF-99 F2: neither expired email carries a manage link, so both reply to the business.
-    assert put_settings(owner, {"contact_email": " Shop@Example.COM "}).status_code == 200
+    confirm_contact_email(people.a, "shop@example.com")
     client = new_client(app)
     late = place(app, people, ready, payment="pay", client=client).json()["id"]
     fake_stripe.confirm(fake_stripe.latest(late))  # paid, but the hold has ended
@@ -338,6 +341,46 @@ def test_a_payment_after_the_time_ran_out_is_refunded_in_full(
     run_send_booking(people.a, unanswered, "booking_expired")
     assert mail_for(_address(people, unanswered))["Headers"]["Reply-To"] == ["shop@example.com"]
     assert "didn't confirm" in mail_for(_address(people, unanswered))["Text"]
+
+
+# ZIF-73 F9 FENCE. A client may confirm with Stripe directly after the suspension: reconcile then
+# books nothing, announces nothing, ends the hold, and settle gives the money back (paid) or lets
+# go of the hold (checked). Kills: no gate on the booking step; a gate that leaves the hold alive,
+# so settle sees an awaiting booking and does nothing.
+@pytest.mark.parametrize("kind", ["pay", "check"])
+def test_a_payment_landing_after_the_suspension_books_nothing_and_is_given_back(
+    people: People,
+    app: FastAPI,
+    ready: str,
+    fake_stripe: FakeGateway,
+    app_engine: Engine,
+    migrate_engine: Engine,
+    kind: str,
+) -> None:
+    first = place(app, people, ready, payment=kind, starts_at=at("09:00")).json()["id"]
+    fake_stripe.confirm(fake_stripe.latest(first))
+    payments.reconcile(people.a, fake_stripe.latest(first))
+    assert status_of(people, first) in ("pending", "confirmed")  # positive control
+    late = place(app, people, ready, payment=kind, starts_at=at("10:00")).json()["id"]
+    intent = fake_stripe.latest(late)
+    assert intent.startswith("pi_")
+    suspend(people.a)
+
+    fake_stripe.confirm(intent)
+    payments.reconcile(people.a, intent)
+
+    assert status_of(people, late) == "expired"
+    assert history(people, late) == ["created", "expired"]
+    assert emails(app_engine, people, late) == {}
+    tag = "paid" if kind == "pay" else "checked"
+    assert any(f":{late}:{tag}" in key for key in settle_keys(app_engine, people, late))
+    due_now(migrate_engine, late)
+    run("payment.settle")
+    if kind == "pay":
+        assert fake_stripe.refunded() == [PRICE]
+    else:
+        assert fake_stripe.intents[intent]["status"] == "canceled"
+    assert pay_rows(people, late)[0]["settled_at"] is not None
 
 
 def _address(people: People, booking_id: str) -> str:
@@ -940,6 +983,7 @@ def test_the_queue_says_which_requests_are_paid(
         "currency": currency,
         "refunded_minor": 0,
         "refund_failed": False,
+        "fees": {"stripe_fee_minor": None, "application_fee_minor": 0, "net_minor": None},
     }
     assert (queue[checked]["payment"]["kind"], queue[checked]["payment"]["status"]) == (
         "check",

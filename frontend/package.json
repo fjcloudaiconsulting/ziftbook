@@ -1,38 +1,39 @@
 {
   "name": "ziftbook-web",
   "private": true,
+  "type": "module",
   "scripts": {
     "generate": "openapi-ts -s",
     "dev": "openapi-ts -s && next dev",
     "build": "openapi-ts -s && next build",
     "start": "next start",
-    "lint": "eslint",
+    "lint": "eslint --max-warnings 0 && node scripts/check-code-strings.mjs",
     "typecheck": "openapi-ts -s && next typegen && tsc --noEmit",
     "test": "node --test \"tests/*.test.mjs\""
   },
   "dependencies": {
     "@opentelemetry/api": "1.10.0",
-    "@opentelemetry/exporter-metrics-otlp-http": "0.300.0",
-    "@opentelemetry/exporter-trace-otlp-http": "0.300.0",
-    "@opentelemetry/resources": "3.0.0",
-    "@opentelemetry/sdk-metrics": "3.0.0",
-    "@opentelemetry/sdk-trace": "3.0.0",
-    "@stripe/stripe-js": "10.1.0",
-    "next": "16.4.2",
-    "next-intl": "4.14.9",
+    "@opentelemetry/exporter-metrics-otlp-http": "0.301.2",
+    "@opentelemetry/exporter-trace-otlp-http": "0.301.2",
+    "@opentelemetry/resources": "3.1.1",
+    "@opentelemetry/sdk-metrics": "3.1.1",
+    "@opentelemetry/sdk-trace": "3.1.1",
+    "@stripe/stripe-js": "10.5.0",
+    "next": "16.5.0",
+    "next-intl": "4.16.3",
     "react": "19.3.1",
     "react-dom": "19.3.1"
   },
   "devDependencies": {
     "@hey-api/openapi-ts": "0.99.0",
-    "@types/node": "^24",
+    "@types/node": "^26.0.0",
     "@types/react": "^19",
     "@types/react-dom": "^19",
     "eslint": "^9",
-    "eslint-config-next": "16.4.2",
+    "eslint-config-next": "16.5.0",
     "typescript": "6.0.3"
   },
-  "packageManager": "pnpm@12.14.0",
+  "packageManager": "pnpm@12.26.0",
   "engines": {
     "node": ">=24"
   }
