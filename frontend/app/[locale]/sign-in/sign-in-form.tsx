@@ -56,6 +56,10 @@ export function SignInForm({ turnstileSiteKey }: { turnstileSiteKey: string | nu
       setEmailError(form("invalidEmail"));
     } else if (meaning === "try_later") {
       setMessage({ tone: "note", text: t(outcome.code === "challenge_required" ? "tryLater" : "tooMany") });
+    } else if (meaning === "suspended") {
+      setMessage({ tone: "error", text: t("suspended") });
+    } else if (meaning === "paused") {
+      setMessage({ tone: "error", text: t("paused") });
     } else if (outcome.status === 403 && outcome.code === "no_tenant") {
       // Only after a correct password (the server checks it first): a client's own account, or a removed member's,
       // has no business. A plain link, a full page load: the account pages enforce their own policy (ZIF-146).
@@ -63,10 +67,6 @@ export function SignInForm({ turnstileSiteKey }: { turnstileSiteKey: string | nu
         tone: "error",
         text: t.rich("noTenant", { account: (chunks) => <a href={`/${locale}/account/sign-in`}>{chunks}</a> }),
       });
-    } else if (meaning === "suspended") {
-      setMessage({ tone: "error", text: t("suspended") });
-    } else if (meaning === "paused") {
-      setMessage({ tone: "error", text: t("paused") });
     } else if (outcome.status === 403) {
       setMessage({ tone: "error", text: t("noBusiness") });
     } else {
