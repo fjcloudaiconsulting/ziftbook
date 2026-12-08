@@ -14,7 +14,7 @@ networks:
 
 services:
   postgres:
-    image: mirror.gcr.io/library/postgres:18@sha256:e754b839f447639b7004895f4d8a4bfcb4e9dbe3a1bc035f27f646562a16fd61
+    image: mirror.gcr.io/library/postgres:18@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
     environment:
       POSTGRES_USER: ziftbook
       POSTGRES_PASSWORD: ziftbook
@@ -32,7 +32,7 @@ services:
 
   # Creates the database roles (backend/migrations/bootstrap.sql) on every start; idempotent.
   db-init:
-    image: mirror.gcr.io/library/postgres:18@sha256:e754b839f447639b7004895f4d8a4bfcb4e9dbe3a1bc035f27f646562a16fd61
+    image: mirror.gcr.io/library/postgres:18@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
     depends_on:
       postgres:
         condition: service_healthy
@@ -209,7 +209,7 @@ services:
 
   # Catches every email sent locally, through its HTTP API: http://localhost:8025
   mailpit:
-    image: mirror.gcr.io/axllent/mailpit:v1.34.0@sha256:23a2ef85bc50853ab3093645d1d64679afd8887e89da5e48a88940c172591a4e
+    image: mirror.gcr.io/axllent/mailpit:v1.34.1@sha256:1c0beb8db617aa61841cfcbb166529a6c246f606059038e3b0bf08d609fbfb3d
     ports:
       - "127.0.0.1:8025:8025"
     # The image's own check plus a network: a retry after a failed port bind can leave Mailpit
@@ -224,7 +224,7 @@ services:
   # identity (the keys in the backend's environment) and no anonymous access; the bucket
   # policy below opens the media bucket for reading.
   seaweedfs:
-    image: mirror.gcr.io/chrislusf/seaweedfs:4.54@sha256:4b42c212543a0acd4c0e675215ecdcaf62a186ef98def76c7e12701871222d15
+    image: mirror.gcr.io/chrislusf/seaweedfs:4.57@sha256:ac75168c58bd25cb9a01ae7e41647373c53a20894ed5696f3aa2d17f12a29e6f
     command: ["server", "-s3", "-s3.config=/etc/seaweedfs/s3.json", "-dir=/data"]
     ports:
       - "127.0.0.1:8333:8333"
@@ -242,7 +242,7 @@ services:
   # Creates the two buckets, the media bucket's public-read policy and the uploads bucket's CORS
   # (the browser PUTs from the web app's origin) on every start; idempotent.
   seaweedfs-init:
-    image: mirror.gcr.io/amazon/aws-cli:2.41.1@sha256:538a9a80bc7c78e3228bc65100404a5dbd89ad812a547004c05ea20109543432
+    image: mirror.gcr.io/amazon/aws-cli:2.43.4@sha256:5fd62223d23c67e52e126f203861ff79c77c53522db4fabf02c6afeee92b96c0
     depends_on:
       seaweedfs:
         condition: service_healthy
