@@ -18,9 +18,9 @@
     "@opentelemetry/resources": "3.1.1",
     "@opentelemetry/sdk-metrics": "3.1.1",
     "@opentelemetry/sdk-trace": "3.1.1",
-    "@stripe/stripe-js": "10.3.0",
-    "next": "16.4.6",
-    "next-intl": "4.15.3",
+    "@stripe/stripe-js": "10.5.0",
+    "next": "16.5.0",
+    "next-intl": "4.16.3",
     "react": "19.3.1",
     "react-dom": "19.3.1"
   },
@@ -30,10 +30,10 @@
     "@types/react": "^19",
     "@types/react-dom": "^19",
     "eslint": "^9",
-    "eslint-config-next": "16.4.6",
+    "eslint-config-next": "16.5.0",
     "typescript": "6.0.3"
   },
-  "packageManager": "pnpm@12.22.0",
+  "packageManager": "pnpm@12.26.0",
   "engines": {
     "node": ">=24"
   }
