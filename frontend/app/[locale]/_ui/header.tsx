@@ -3,12 +3,12 @@
 import { useLocale, useTranslations } from "next-intl";
 import { type MouseEvent, useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
 
-import { accountSetLocale, sessionRead } from "@/api-client";
 import { Link, usePathname, useRouter } from "@/i18n/navigation";
 import { routing } from "@/i18n/routing";
-import { isAdminPath, movesOnPick, pickedHere, recordPick, resolveLocale, savePickedLanguage, subscribePick, takeUnsavedNotice } from "@/lib/locale";
+import { movesOnPick, pickedHere, recordPick, subscribePick, takeUnsavedNotice, usesSavedPublicLanguage } from "@/lib/locale";
 
-import { send } from "./parts";
+import { useOwnLanguage } from "@/lib/use-own-language";
+
 import styles from "./ui.module.css";
 
 type Locale = (typeof routing.locales)[number];
@@ -153,73 +153,29 @@ export function LanguageSwitcher({ own }: { own?: OwnLanguage }) {
   );
 }
 
-/**
- * ZIF-102, ruling 4: on a public page, the booking page included, a signed-in viewer's own language
- * wins over the link (CONTRIBUTING.md, "Which language a person sees"); a guest keeps the page's.
- * Reads GET /api/session once per page, moves the page when needed, and answers the save for the
- * language button (undefined for a guest). `hold`: the page must not move now (the checkout
- * resuming a booking from its address, where a move would remount it mid-check). Never on the
- * platform admin's pages (isAdminPath).
- */
-export function useOwnLanguage({ hold = false }: { hold?: boolean } = {}): OwnLanguage | undefined {
-  const locale = useLocale();
-  const pathname = usePathname();
-  const router = useRouter();
-  const admin = isAdminPath(pathname);
-  // The person the page was read for: a pick saves to them only (savePickedLanguage).
-  const [viewer, setViewer] = useState<{ user_id: string; tenant_id: string } | null>(null);
-
-  useEffect(() => {
-    if (admin) return;
-    let cancelled = false;
-    void send(sessionRead()).then((outcome) => {
-      if (cancelled || outcome.status !== 200 || !outcome.data) return;
-      setViewer({ user_id: outcome.data.user_id, tenant_id: outcome.data.tenant_id });
-      if (hold) return;
-      const own = resolveLocale({
-        own: outcome.data.locale,
-        signedIn: true,
-        surface: "public",
-        browser: [],
-        business: null,
-        url: locale as Locale,
-        picked: pickedHere(outcome.data.user_id),
-      });
-      if (own !== locale) router.replace(`${pathname}${window.location.search}`, { locale: own });
-    });
-    return () => {
-      cancelled = true;
-    };
-    // Once per page: a pick made here afterwards is the person's (and saved, or `picked`).
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  if (admin || !viewer) return undefined;
-  return {
-    user: viewer.user_id,
-    async save(picked) {
-      const result = await savePickedLanguage(viewer, () => send(sessionRead()), () => send(accountSetLocale({ body: { locale: picked } })));
-      // Someone else signed in in another tab: start over as them, as the console does.
-      if (result === "mismatch") window.location.reload();
-      // Signed out meanwhile: the button changes only this view again.
-      if (result === "signedOut") setViewer(null);
-      return result === "saved";
-    },
-  };
+function SavedLanguageSwitcher() {
+  return <LanguageSwitcher own={useOwnLanguage()} />;
 }
 
-/** The language button of a public page, for a signed-in viewer their own language (useOwnLanguage). */
-export function OwnLanguageSwitcher({ hold = false }: { hold?: boolean }) {
-  return <LanguageSwitcher own={useOwnLanguage({ hold })} />;
+export function OwnLanguageSwitcher() {
+  return usesSavedPublicLanguage(usePathname()) ? <SavedLanguageSwitcher /> : <LanguageSwitcher />;
 }
 
-export function Header() {
+/** `end`: what sits after the language button (the account pages' account button, ZIF-146). */
+export function Header({ end }: { end?: React.ReactNode }) {
   return (
     <header className={styles.top}>
       <Link className={styles.wordmark} href="/">
         ziftbook
       </Link>
-      <OwnLanguageSwitcher />
+      {end ? (
+        <span className={styles.headerActions}>
+          <OwnLanguageSwitcher />
+          {end}
+        </span>
+      ) : (
+        <OwnLanguageSwitcher />
+      )}
     </header>
   );
 }

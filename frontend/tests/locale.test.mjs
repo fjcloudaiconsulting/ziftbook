@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { describe, test } from "node:test";
 
-import { browserLocale, forgetPick, isAdminPath, movesOnPick, pickedHere, recordPick, resolveLocale, savePickedLanguage, subscribePick, takeUnsavedNotice } from "../lib/locale.ts";
+import { browserLocale, forgetPick, isAdminPath, movesOnPick, pickedHere, recordPick, resolveLocale, savePickedLanguage, subscribePick, takeUnsavedNotice, usesSavedPublicLanguage } from "../lib/locale.ts";
 
 const base = { own: null, signedIn: true, surface: "console", browser: [], business: null, url: "en", picked: null };
 
@@ -159,9 +159,17 @@ describe("platform admin pages (isAdminPath)", () => {
     assert.equal(isAdminPath("/sign-in"), false);
   });
 
-  test("guard: the public language hook skips its viewer logic there", () => {
-    const src = readFileSync(new URL("../app/[locale]/_ui/header.tsx", import.meta.url), "utf8");
-    assert.match(src, /const admin = isAdminPath\(pathname\);[\s\S]*if \(admin\) return;[\s\S]*if \(admin \|\| !viewer\) return undefined;/);
+  test("guard: the public switcher skips saved language on admin routes", () => {
+    assert.equal(usesSavedPublicLanguage("/admin"), false);
+    assert.equal(usesSavedPublicLanguage("/admin/sign-in"), false);
+  });
+
+  test("guard: a localized path reads the same as a locale-less one", () => {
+    // Wrong implementation killed: personalPage given no locales, so "/en/terms" read "en" as a business's slug.
+    for (const path of ["/terms", "/salon-ana", "/account/sign-in"]) {
+      assert.equal(usesSavedPublicLanguage(`/en${path}`), usesSavedPublicLanguage(path), path);
+    }
+    assert.equal(usesSavedPublicLanguage("/en/terms"), true);
   });
 });
 

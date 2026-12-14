@@ -25,8 +25,8 @@ function sources(dir) {
   });
 }
 
-/** The personal pages' own files, and every shared file under app/[locale]/_ui they import, followed through. */
-function personalFiles() {
+/** The personal pages' own files, and every file under `within` they import, followed through. */
+function personalFiles(within = [join(LOCALE_DIR, "_ui")]) {
   const seen = new Set();
   const queue = PERSONAL_DIRS.flatMap(sources);
   while (queue.length) {
@@ -34,8 +34,8 @@ function personalFiles() {
     if (seen.has(file)) continue;
     seen.add(file);
     for (const [, spec] of readFileSync(file, "utf8").matchAll(/from\s+["']([^"']+)["']/g)) {
-      const base = spec.startsWith("@/app/") ? join(WEB_DIR, spec.slice(2)) : spec.startsWith(".") ? resolve(dirname(file), spec) : null;
-      if (!base || !base.startsWith(join(LOCALE_DIR, "_ui"))) continue;
+      const base = spec.startsWith("@/") ? join(WEB_DIR, spec.slice(2)) : spec.startsWith(".") ? resolve(dirname(file), spec) : null;
+      if (!base || !within.some((dir) => base.startsWith(dir))) continue;
       for (const candidate of [base, `${base}.tsx`, `${base}.ts`]) {
         if (existsSync(candidate) && statSync(candidate).isFile()) queue.push(candidate);
       }
@@ -98,6 +98,8 @@ const ALLOWED = new Map([
   ["booking/manage-booking.tsx", new Set(["mailtoHref(contact)"])],
   // A service's photo thumb URL on an <img>, as on the services page: never runs script, img-src limits it.
   ["_ui/service-tile.tsx", new Set(["photo"])],
+  // Turnstile's action name, not a URL: one of two literals from linkRequestShape (lib/client-account.ts).
+  ["_ui/link-request.tsx", new Set(["shape.action"])],
 ]);
 
 /** Every JSX expression given to one of these attributes, braces balanced. */
@@ -204,6 +206,56 @@ describe("what the enforced policy needs", () => {
       assert.ok(existsSync(layout), `${name(dir)} has a layout`);
       assert.match(readFileSync(layout, "utf8"), /<CspGuard \/>/, name(layout));
     }
+  });
+});
+
+describe("fill only on an explicit action (security B3.4)", () => {
+  // Where a person's own details may be read, among every file the booking, checkout, manage, invite and account
+  // pages render (security review 1): the checkout's own handlers (tests/client-account.test.mjs pins them to the
+  // offer's click and the re-check of an account already filled in from) and the account page itself.
+  const READS = new Map([
+    ["platformAccountRead", new Set(["[slug]/booking-page.tsx", "account/your-bookings.tsx"])],
+    ["platformAccountHistory", new Set(["account/your-bookings.tsx"])],
+  ]);
+
+  function readers(files) {
+    const found = new Map([...READS.keys()].map((call) => [call, new Set()]));
+    for (const [file, text] of files) {
+      for (const call of READS.keys()) if (new RegExp(`\\b${call}\\(`).test(text)) found.get(call).add(file);
+    }
+    return found;
+  }
+
+  test("fence: a person's details are read only where the person asked for them", () => {
+    // Wrong implementation killed: the header's account button reading GET /api/account on load to show "whoever is
+    // signed in", which puts a staff member's name and email into every booking page they open.
+    const found = readers(FILES.map((file) => [name(file), readFileSync(file, "utf8")]));
+    for (const [call, allowed] of READS) assert.deepEqual([...found.get(call)].sort(), [...allowed].sort(), call);
+    assert.ok(FILES.some((file) => name(file) === "_ui/account-button.tsx"), "the walk reaches the header's account button");
+  });
+
+  test("the check itself catches a read in any rendered file", () => {
+    const found = readers([["_ui/account-button.tsx", "useEffect(() => { void send(platformAccountRead()); }, []);"]]);
+    assert.deepEqual([...found.get("platformAccountRead")], ["_ui/account-button.tsx"]);
+  });
+
+  test("fence: no personal page reads the console session's details, through any import chain", () => {
+    // Wrong implementation killed: the checkout's old on-load GET /api/session, which put a signed-in staff
+    // member's name and email into every booking page they merely opened; or the same read reached through a
+    // @/lib helper, such as the header mounting useOwnLanguage() without its gate.
+    const reached = personalFiles([join(LOCALE_DIR, "_ui"), join(WEB_DIR, "lib")]);
+    const hook = join(WEB_DIR, "lib", "use-own-language.ts");
+    assert.ok(reached.includes(hook), "the walk follows imports into @/lib");
+    for (const file of reached) {
+      if (file !== hook) assert.doesNotMatch(readFileSync(file, "utf8"), /\bsessionRead\b/, file.slice(WEB_DIR.length));
+    }
+    // The one reader: both reads sit behind usesSavedPublicLanguage, which is false on every personal page
+    // (language-wiring.test.mjs). The first read is readSavedPublicLanguage's gated callback; the second, the save,
+    // is reachable only once that read has set a viewer.
+    const text = readFileSync(hook, "utf8");
+    assert.equal(text.match(/\bsessionRead\(/g)?.length, 2);
+    assert.match(text, /readSavedPublicLanguage\(pathname, locale, \(\) => send\(sessionRead\(\)\)\)/);
+    assert.match(text, /if \(!viewer \|\| !usesSavedPublicLanguage\(pathname\)\) return undefined;\s*return \{[\s\S]*savePickedLanguage\(viewer, \(\) => send\(sessionRead\(\)\)/);
   });
 });
 

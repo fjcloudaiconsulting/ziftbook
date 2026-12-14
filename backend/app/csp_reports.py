@@ -66,7 +66,11 @@ OVERFLOW = {"csp.directive": "other", "csp.disposition": "other", "csp.blocked":
 # segment names). scripts/check-csp-pages.test.mjs fails when this and the app's pages differ.
 PAGES = (
     "/[locale]",
+    "/[locale]/account",
+    "/[locale]/account/complete",
     "/[locale]/account/contact-email",
+    "/[locale]/account/sign-in",
+    "/[locale]/account/sign-up",
     "/[locale]/admin",
     "/[locale]/admin/businesses",
     "/[locale]/admin/businesses/[id]",

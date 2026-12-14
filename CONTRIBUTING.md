@@ -1215,8 +1215,8 @@ the check identifies them from message-catalog filenames, so adding a language n
 A person's language is their own: `users.locale`, set with `PUT /api/session/locale`, the same in every business
 they belong to. NULL means they chose none. The business's `language` setting is only a fallback.
 
-- Wherever the viewer is known (signed in), their saved language wins over the URL and the browser, on every
-  surface: the console and every public page, the booking page included.
+- A signed-in viewer's saved language wins over the URL and the browser on the console and non-personal public
+  pages. Booking, checkout, manage, invite and account pages use the URL's language (ZIF-146).
 - Signed in with no saved language: in the console, the browser's language, else the business's; on a public page,
   the URL's.
 - A guest: the URL's. An address without a language (`/`, a shared `/{slug}`) gets the browser's
@@ -1224,12 +1224,11 @@ they belong to. NULL means they chose none. The business's `language` setting is
 - An email: the recipient's own language, else the business's. Its links carry the language it is written in.
 
 No cookie carries the language (`localeCookie: false`); the stored preference lives on the account. The web app
-applies these rules in one function, `resolveLocale` (`frontend/lib/locale.ts`): the console's shell, and on every
-public page the language button (`OwnLanguageSwitcher`, the booking page's included), read `GET /api/session` and
-move the page to the language it gives. The checkout does not move while it resumes a booking from its address.
-The platform admin's pages (`/admin`) keep the URL's language and never read or write a business person's. The language button saves a
-signed-in person's pick to their account; a pick that could not be saved applies in that tab until the page is
-loaded again.
+applies these rules in `resolveLocale` (`frontend/lib/locale.ts`). The console shell and the language button on
+non-personal public pages read `GET /api/session` and apply the viewer's saved language. Personal pages and
+platform admin pages use the URL locale and never read the business session. Checkout can resume from its address
+without an automatic language change. Where the session is read, the language button saves a signed-in viewer's
+pick to their account. A pick that could not be saved applies in that tab until the page is loaded again.
 
 ### Adding a language
 
