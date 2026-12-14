@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.48.0](https://github.com/fjcloudaiconsulting/ziftbook/compare/v0.47.2...v0.48.0) (2026-12-14)
+
+
+### Features
+
+* **web:** clients sign in, sign up and see their bookings from the booking page (ZIF-146) ([#367](https://github.com/fjcloudaiconsulting/ziftbook/issues/367)) ([b19a470](https://github.com/fjcloudaiconsulting/ziftbook/commit/b19a470f565311e8d86d5960429b63f49a123c7d))
+* **web:** the booking, checkout, manage and account pages enforce their Content-Security-Policy (ZIF-146) ([#360](https://github.com/fjcloudaiconsulting/ziftbook/issues/360)) ([e0dc795](https://github.com/fjcloudaiconsulting/ziftbook/commit/e0dc7956e3880860e5dae3f6361e9c8a98191d19))
+
 ## [0.47.2](https://github.com/fjcloudaiconsulting/ziftbook/compare/v0.47.1...v0.47.2) (2026-12-14)
 
 
