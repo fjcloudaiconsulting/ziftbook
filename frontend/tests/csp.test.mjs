@@ -7,9 +7,10 @@ import { join } from "node:path";
 import { topLevelRoutes } from "../../scripts/check-reserved-routes.mjs";
 import { cspFor, cspHeaderFor, enforcedFor, newNonce, originOf, OTHER_ROUTES, PERSONAL_ROUTES, personalPage, trustedTypesReportOnly } from "../lib/csp.ts";
 import { mustReload } from "../lib/personal-pages.ts";
+import { routing } from "../i18n/routing.ts";
 
 const LOCALE_DIR = join(new URL("..", import.meta.url).pathname, "app", "[locale]");
-const LOCALES = ["en", "nl", "pt"];
+const LOCALES = routing.locales;
 
 // directive name -> its sources, as one space-separated string.
 function directives(policy) {
