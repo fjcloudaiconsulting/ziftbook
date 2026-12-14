@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.47.2](https://github.com/fjcloudaiconsulting/ziftbook/compare/v0.47.1...v0.47.2) (2026-12-14)
+
+
+### Bug Fixes
+
+* **deps:** override zod to 4.6.6+ for the eslint lint chain ([#496](https://github.com/fjcloudaiconsulting/ziftbook/issues/496)) ([e23419d](https://github.com/fjcloudaiconsulting/ziftbook/commit/e23419d9bf3e1f8aa13067a5119bf663ee55084c))
+
 ## [0.47.1](https://github.com/fjcloudaiconsulting/ziftbook/compare/v0.47.0...v0.47.1) (2026-12-08)
 
 
