@@ -139,7 +139,7 @@ export function PaymentStep({
     return (
       <>
         {legend && <p className={`${styles.label} ${styles.payLegend}`}>{t("payTitle")}</p>}
-        <div className={styles.choice} style={{ cursor: "default" }}>
+        <div className={`${styles.choice} ${styles.staticChoice}`}>
           <span>
             <b>{offer.rest ? t("payDeposit", { deposit: due, rest: formatMoney(offer.rest.amount_minor, offer.rest.currency, locale) }) : t("payNow", { price: due })}</b>
             <em>{payHint}</em>
