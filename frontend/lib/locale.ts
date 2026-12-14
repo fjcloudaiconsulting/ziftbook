@@ -114,7 +114,7 @@ export function isAdminPath(pathname: string): boolean {
 
 /** next-intl gives the language switcher a pathname without its locale prefix. */
 export function usesSavedPublicLanguage(pathname: string): boolean {
-  return !isAdminPath(pathname) && !personalPage(pathname, []);
+  return !isAdminPath(pathname) && !personalPage(pathname, routing.locales);
 }
 
 export async function readSavedPublicLanguage(

@@ -25,8 +25,8 @@ function sources(dir) {
   });
 }
 
-/** The personal pages' own files, and every shared file under app/[locale]/_ui they import, followed through. */
-function personalFiles() {
+/** The personal pages' own files, and every file under `within` they import, followed through. */
+function personalFiles(within = [join(LOCALE_DIR, "_ui")]) {
   const seen = new Set();
   const queue = PERSONAL_DIRS.flatMap(sources);
   while (queue.length) {
@@ -34,8 +34,8 @@ function personalFiles() {
     if (seen.has(file)) continue;
     seen.add(file);
     for (const [, spec] of readFileSync(file, "utf8").matchAll(/from\s+["']([^"']+)["']/g)) {
-      const base = spec.startsWith("@/app/") ? join(WEB_DIR, spec.slice(2)) : spec.startsWith(".") ? resolve(dirname(file), spec) : null;
-      if (!base || !base.startsWith(join(LOCALE_DIR, "_ui"))) continue;
+      const base = spec.startsWith("@/") ? join(WEB_DIR, spec.slice(2)) : spec.startsWith(".") ? resolve(dirname(file), spec) : null;
+      if (!base || !within.some((dir) => base.startsWith(dir))) continue;
       for (const candidate of [base, `${base}.tsx`, `${base}.ts`]) {
         if (existsSync(candidate) && statSync(candidate).isFile()) queue.push(candidate);
       }
@@ -239,10 +239,23 @@ describe("fill only on an explicit action (security B3.4)", () => {
     assert.deepEqual([...found.get("platformAccountRead")], ["_ui/account-button.tsx"]);
   });
 
-  test("fence: no personal page reads the console session's details", () => {
+  test("fence: no personal page reads the console session's details, through any import chain", () => {
     // Wrong implementation killed: the checkout's old on-load GET /api/session, which put a signed-in staff
-    // member's name and email into every booking page they merely opened.
-    for (const file of FILES) assert.doesNotMatch(readFileSync(file, "utf8"), /\bsessionRead\b/, name(file));
+    // member's name and email into every booking page they merely opened; or the same read reached through a
+    // @/lib helper, such as the header mounting useOwnLanguage() without its gate.
+    const reached = personalFiles([join(LOCALE_DIR, "_ui"), join(WEB_DIR, "lib")]);
+    const hook = join(WEB_DIR, "lib", "use-own-language.ts");
+    assert.ok(reached.includes(hook), "the walk follows imports into @/lib");
+    for (const file of reached) {
+      if (file !== hook) assert.doesNotMatch(readFileSync(file, "utf8"), /\bsessionRead\b/, file.slice(WEB_DIR.length));
+    }
+    // The one reader: both reads sit behind usesSavedPublicLanguage, which is false on every personal page
+    // (language-wiring.test.mjs). The first read is readSavedPublicLanguage's gated callback; the second, the save,
+    // is reachable only once that read has set a viewer.
+    const text = readFileSync(hook, "utf8");
+    assert.equal(text.match(/\bsessionRead\(/g)?.length, 2);
+    assert.match(text, /readSavedPublicLanguage\(pathname, locale, \(\) => send\(sessionRead\(\)\)\)/);
+    assert.match(text, /if \(!viewer \|\| !usesSavedPublicLanguage\(pathname\)\) return undefined;\s*return \{[\s\S]*savePickedLanguage\(viewer, \(\) => send\(sessionRead\(\)\)/);
   });
 });
 

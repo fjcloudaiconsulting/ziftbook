@@ -1,6 +1,8 @@
 // ZIF-146: plain logic for a client's own ziftbook account (no business), kept free of React so node --test can
 // run it. Nothing here looks anyone up: every answer is about the person signed in on this browser.
 
+import { routing } from "../i18n/routing.ts";
+
 import { signInOutcome } from "./account.ts";
 import { phoneValue, slugLooksValid } from "./booking-page.ts";
 import { dateLocale } from "./console.ts";
@@ -87,13 +89,11 @@ export function historyWhen(
   return { text: upcoming ? `${day}, ${time}` : day, city: zone === readerZone ? null : zoneCity(zone) };
 }
 
-const LANGUAGES = ["en", "nl", "pt"] as const;
-
 /** A service's name in the reader's language, else in the first language it has; `lang` marks text in another
  * language than the page's. */
 export function historyServiceName(names: Record<string, string>, locale: string): { text: string; lang: string | null } {
   if (names[locale]) return { text: names[locale], lang: null };
-  const other = LANGUAGES.find((l) => names[l]);
+  const other = routing.locales.find((l) => names[l]);
   return other ? { text: names[other], lang: other } : { text: "", lang: null };
 }
 

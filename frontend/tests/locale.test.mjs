@@ -163,6 +163,14 @@ describe("platform admin pages (isAdminPath)", () => {
     assert.equal(usesSavedPublicLanguage("/admin"), false);
     assert.equal(usesSavedPublicLanguage("/admin/sign-in"), false);
   });
+
+  test("guard: a localized path reads the same as a locale-less one", () => {
+    // Wrong implementation killed: personalPage given no locales, so "/en/terms" read "en" as a business's slug.
+    for (const path of ["/terms", "/salon-ana", "/account/sign-in"]) {
+      assert.equal(usesSavedPublicLanguage(`/en${path}`), usesSavedPublicLanguage(path), path);
+    }
+    assert.equal(usesSavedPublicLanguage("/en/terms"), true);
+  });
 });
 
 describe("who moves the page after a pick (movesOnPick)", () => {
