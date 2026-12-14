@@ -280,10 +280,19 @@ class HistoryPage(BaseModel):
     next: str | None  # the cursor of the next page; None on the last
 
 
-HISTORY = text("SELECT * FROM own_bookings(:h, :before_starts_at, :before_key, :limit)")
+# By name, never *: a running release keeps prepared statements, and a migration adding a column
+# to these functions would fail them with "cached plan must not change result type".
+HISTORY_COLUMNS = (
+    "business_name, business_slug, business_timezone, starts_at, ends_at, status, service_name,"
+    " price_amount_minor, price_currency, worker_display_name, sort_key"
+)
+HISTORY = text(
+    f"SELECT {HISTORY_COLUMNS} FROM own_bookings(:h, :before_starts_at, :before_key, :limit)"
+)
 # One section (0114): upcoming soonest first after the cursor, or past newest first before it.
 HISTORY_SECTION = text(
-    "SELECT * FROM own_bookings_in(:h, :upcoming, :after_starts_at, :after_key, :limit)"
+    f"SELECT {HISTORY_COLUMNS}"
+    " FROM own_bookings_in(:h, :upcoming, :after_starts_at, :after_key, :limit)"
 )
 Section = Literal["upcoming", "past"]
 HISTORY_WINDOW = timedelta(minutes=1)

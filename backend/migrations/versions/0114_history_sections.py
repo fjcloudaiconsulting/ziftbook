@@ -3,7 +3,7 @@
 own_bookings_in is own_bookings (0113) for one section at a time, so "Your bookings" shows the next
 booking first from its first page, however many lie ahead (PR 6 fold). The API pages
 newest first otherwise, and with more than a page of bookings ahead the next one sat on a later
-page. Upcoming: still standing (pending, awaiting payment, confirmed) and not ended yet, one in
+page. Upcoming: still standing (pending, confirmed) and not ended yet, one in
 progress included, soonest first, after the cursor. Past: everything else, newest first, before
 the cursor. The server decides the sections; the page only shows them.
 
@@ -48,8 +48,8 @@ ROWS = """
                  AND NOT EXISTS (SELECT FROM booking_payments p
                                  WHERE p.booking_id = b.id AND p.status IN ('checked', 'paid')))"""
 
-# Still to come: still standing, and not ended (a booking in progress is still to come).
-UPCOMING = "b.status IN ('pending', 'awaiting_payment', 'confirmed') AND b.ends_at > now()"
+# Still to come: standing and not ended (one in progress counts); ROWS drops awaiting_payment.
+UPCOMING = "b.status IN ('pending', 'confirmed') AND b.ends_at > now()"
 
 FUNCTION = f"""
 CREATE FUNCTION own_bookings_in(
