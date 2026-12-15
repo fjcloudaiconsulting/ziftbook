@@ -28,7 +28,6 @@ from tests.conftest import (
     fresh_email,
     issue_link,
     migrate_tenant_context,
-    wait_until_blocked,
 )
 
 
@@ -313,10 +312,12 @@ def test_two_links_for_one_email_completed_together_create_one_account(
                 },
             ).one()
         )
-        # The second completion must be waiting on the first's uncommitted user row.
+        # The second completion must still be waiting on the first's uncommitted user row after a
+        # real pause. Without that wait it would already have finished.
         thread = threading.Thread(target=complete_second)
         thread.start()
-        wait_until_blocked(migrate_engine, 1)
+        thread.join(timeout=0.5)
+        assert thread.is_alive()
     thread.join(timeout=10)
     created.append(outcomes["first"])
 
@@ -401,7 +402,9 @@ def test_two_reset_links_used_at_the_same_moment_do_not_deadlock(
         threads = [threading.Thread(target=use, args=(link,)) for link in links]
         for thread in threads:
             thread.start()
-        wait_until_blocked(migrate_engine, 2)
+        # Both must still be queued on the row after a real pause, each holding its own link.
+        threads[0].join(timeout=0.5)
+        assert all(thread.is_alive() for thread in threads)
     for thread in threads:
         thread.join(timeout=10)
 

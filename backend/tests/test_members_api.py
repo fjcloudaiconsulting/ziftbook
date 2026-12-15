@@ -238,7 +238,10 @@ def test_two_owners_acting_on_each_other_serialize_through_the_member_locks(
         ]
         for thread in threads:
             thread.start()
-        wait_until_blocked(app_engine, 2)
+        # Both requests must still be waiting on the held rows after a real pause. A target() that
+        # took no lock would let them finish.
+        threads[0].join(timeout=0.5)
+        assert all(thread.is_alive() for thread in threads)
         # holder commits here, releasing both memberships and letting the two requests proceed.
     for thread in threads:
         thread.join(timeout=10)
@@ -552,7 +555,8 @@ def test_signing_in_with_an_old_cookie_does_not_deadlock_with_a_removal(
             text("SELECT 1 FROM memberships WHERE user_id = :u FOR UPDATE"), {"u": people.only_a}
         )
         thread.start()
-        wait_until_blocked(app_engine, 1)
+        thread.join(timeout=0.5)
+        assert thread.is_alive()  # still waiting on the member row after a real pause
         holder.execute(
             text("DELETE FROM sessions WHERE tenant_id = :t AND user_id = :u"),
             {"t": people.a, "u": people.only_a},
@@ -589,7 +593,8 @@ def test_a_removal_takes_the_booking_lock_before_any_member_row(
         )
         thread = threading.Thread(target=remove)
         thread.start()
-        wait_until_blocked(app_engine, 1)
+        thread.join(timeout=0.5)
+        assert thread.is_alive()  # still waiting on lock 51 after a real pause
         # Blocked on lock 51 and holding no member row yet: NOWAIT must get both.
         holder.execute(
             text("SELECT FROM memberships WHERE id = ANY(:ids) FOR UPDATE NOWAIT"), {"ids": ids}

@@ -26,7 +26,6 @@ from tests.conftest import (
     jobs_as_the_worker,
     member_id,
     migrate_tenant_context,
-    wait_until_blocked,
 )
 from tests.test_password_auth_db import HASH
 
@@ -497,7 +496,10 @@ def test_concurrent_accepts_of_the_same_link_serialize(
         ).one()
         thread = threading.Thread(target=accept)
         thread.start()
-        wait_until_blocked(migrate_engine, 1)
+        # The second accept must still be waiting on the first's row after a real pause. Without the
+        # row lock it would already have finished: that is what this test kills.
+        thread.join(timeout=0.5)
+        assert thread.is_alive()
     thread.join(timeout=10)
 
     assert first.outcome == "accepted"

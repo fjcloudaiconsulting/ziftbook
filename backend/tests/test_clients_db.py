@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 from app import clients
 from app.db import tenant_context
 from app.errors import ApiError
-from tests.conftest import People, fresh_email, wait_until_blocked
+from tests.conftest import People, fresh_email
 
 
 def seed_client(
@@ -105,7 +105,10 @@ def test_find_or_create_survives_two_bookings_of_the_same_address_at_once(
     assert inserted.wait(timeout=10)
     thread_b_handle = threading.Thread(target=thread_b)
     thread_b_handle.start()
-    wait_until_blocked(app_engine, 1)
+    # B must still be waiting on A's uncommitted row after a real pause. A SELECT-then-INSERT would
+    # not wait: B would already have finished.
+    thread_b_handle.join(timeout=0.5)
+    assert thread_b_handle.is_alive()
     release.set()
     thread_a_handle.join(timeout=10)
     thread_b_handle.join(timeout=10)
