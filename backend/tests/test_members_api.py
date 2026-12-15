@@ -208,6 +208,12 @@ def test_removing_a_member_ends_their_sessions_in_this_business_only(
 
 # Deterministic race: two owners acting on each other serialize through target()'s
 # caller-plus-target locks, taken in one ORDER BY id statement.
+# Mutations (ZIF-309), PATCH: dropping the FOR UPDATE, or locking only the target row, goes red with
+# the helper and with it as a bare return (the outcome decides). Locking the caller first in a
+# separate statement (a deadlock) goes red only with the helper. Dropping ORDER BY m.id stays green:
+# both requests scan the rows in the same order, so this test does not prove the ordering.
+# DELETE: the booking lock (51) already serializes two removals, so dropping either lock alone stays
+# green; only dropping both goes red, with the helper and without.
 @pytest.mark.parametrize("method", ["PATCH", "DELETE"])
 def test_two_owners_acting_on_each_other_serialize_through_the_member_locks(
     people: People, app: FastAPI, app_engine: Engine, migrate_engine: Engine, method: str
@@ -238,10 +244,7 @@ def test_two_owners_acting_on_each_other_serialize_through_the_member_locks(
         ]
         for thread in threads:
             thread.start()
-        # Both requests must still be waiting on the held rows after a real pause. A target() that
-        # took no lock would let them finish.
-        threads[0].join(timeout=0.5)
-        assert all(thread.is_alive() for thread in threads)
+        wait_until_blocked(app_engine, 2)
         # holder commits here, releasing both memberships and letting the two requests proceed.
     for thread in threads:
         thread.join(timeout=10)
@@ -529,7 +532,8 @@ def test_removing_a_member_deletes_their_booking_holds(
 # must not deadlock. The holder does what remove() does (member row FOR UPDATE, then delete their
 # sessions, then end the row) once the sign-in is waiting on the member row. Kills: start() deleting
 # the old cookie's session BEFORE create(): the sign-in then holds that row while it waits, the
-# removal waits on it, and Postgres aborts one of them (40P01).
+# removal waits on it, and Postgres aborts one of them (40P01). Verified red (500 instead of 403)
+# only with the helper; as a bare return the sign-in can run after the removal and pass (ZIF-309).
 def test_signing_in_with_an_old_cookie_does_not_deadlock_with_a_removal(
     people: People, app: FastAPI, app_engine: Engine, migrate_engine: Engine
 ) -> None:
@@ -555,8 +559,7 @@ def test_signing_in_with_an_old_cookie_does_not_deadlock_with_a_removal(
             text("SELECT 1 FROM memberships WHERE user_id = :u FOR UPDATE"), {"u": people.only_a}
         )
         thread.start()
-        thread.join(timeout=0.5)
-        assert thread.is_alive()  # still waiting on the member row after a real pause
+        wait_until_blocked(app_engine, 1)
         holder.execute(
             text("DELETE FROM sessions WHERE tenant_id = :t AND user_id = :u"),
             {"t": people.a, "u": people.only_a},
@@ -572,7 +575,8 @@ def test_signing_in_with_an_old_cookie_does_not_deadlock_with_a_removal(
     assert [r.status_code if isinstance(r, Response) else r for r in results] == [403]
 
 
-# 8: a removal takes the booking lock before any member row.
+# 8: a removal takes the booking lock before any member row. Locking the member rows first goes red
+# (NOWAIT fails) only with the helper; as a bare return the holder can run first and pass (ZIF-309).
 def test_a_removal_takes_the_booking_lock_before_any_member_row(
     people: People, app: FastAPI, app_engine: Engine
 ) -> None:
@@ -593,8 +597,7 @@ def test_a_removal_takes_the_booking_lock_before_any_member_row(
         )
         thread = threading.Thread(target=remove)
         thread.start()
-        thread.join(timeout=0.5)
-        assert thread.is_alive()  # still waiting on lock 51 after a real pause
+        wait_until_blocked(app_engine, 1)
         # Blocked on lock 51 and holding no member row yet: NOWAIT must get both.
         holder.execute(
             text("SELECT FROM memberships WHERE id = ANY(:ids) FOR UPDATE NOWAIT"), {"ids": ids}
