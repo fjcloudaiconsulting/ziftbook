@@ -331,6 +331,7 @@ def test_member_removal_tombstones_after_upcoming_booking_check(
         if connected:
             connection = insert_connection(db, people.a, worker, people.only_a)
             google_block(db, people.a, worker, connection)
+            db.execute(text(f"UPDATE google_calendar_connections SET {IDENTITY}"))
     if blocked:
         starts = datetime.now(UTC) + timedelta(days=1)
         book(
@@ -352,10 +353,15 @@ def test_member_removal_tombstones_after_upcoming_booking_check(
         ) == ("worker" if blocked else "removed")
         if connected:
             row = db.execute(
-                text("SELECT state, generation, ciphertext FROM google_calendar_connections")
+                text("""
+                SELECT state, generation, ciphertext, identity_ciphertext IS NOT NULL
+                FROM google_calendar_connections
+                """)
             ).one()
             assert tuple(row) == (
-                ("initializing", 1, b"c" * 16) if blocked else ("revocation_pending", 2, b"c" * 16)
+                ("initializing", 1, b"c" * 16, True)
+                if blocked
+                else ("revocation_pending", 2, b"c" * 16, False)
             )
         assert db.scalar(text("SELECT count(*) FROM google_calendar_oauth_attempts")) == int(
             blocked
