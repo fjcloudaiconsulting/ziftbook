@@ -229,6 +229,27 @@ def test_old_manual_rows_remain_valid(calendar_people: People) -> None:
         )
 
 
+# A well-formed calendar-identity envelope (0115), all five columns.
+IDENTITY = (
+    "identity_key_id = 'test-key', identity_wrapped_dek = '\\x"
+    + "64" * 48
+    + "', identity_wrap_nonce = '\\x"
+    + "69" * 12
+    + "', identity_payload_nonce = '\\x"
+    + "6e" * 12
+    + "', identity_ciphertext = '\\x"
+    + "63" * 16
+    + "'"
+)
+
+
+def test_a_live_link_holds_an_identity(calendar_people: People) -> None:
+    p = calendar_people
+    with tenant_context(p.a) as conn:
+        insert_connection(conn, p.a, member_id(p.a, p.only_a), p.only_a)
+        conn.execute(text(f"UPDATE google_calendar_connections SET {IDENTITY}"))
+
+
 @pytest.mark.parametrize(
     "changes",
     [
@@ -242,6 +263,10 @@ def test_old_manual_rows_remain_valid(calendar_people: People) -> None:
         "token_revision = 0",
         "error_category = 'provider response text'",
         "state = 'revocation_pending'",
+        "identity_key_id = 'test-key'",
+        IDENTITY.replace("'\\x" + "69" * 12 + "'", "'short'"),
+        IDENTITY
+        + ", state = 'revocation_pending', disconnected_at = now(), next_revoke_at = now()",
     ],
 )
 def test_connection_constraints(calendar_people: People, changes: str) -> None:

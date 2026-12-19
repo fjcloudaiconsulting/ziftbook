@@ -16,8 +16,8 @@ from app.errors import ApiError
 from app.main import create_app
 from tests.conftest import People, member_id, signed_in
 from tests.test_bookings_db import book, insert_booking, seed_service
+from tests.test_calendar_db import IDENTITY, google_block, insert_attempt, insert_connection
 from tests.test_calendar_db import calendar_people as calendar_people
-from tests.test_calendar_db import google_block, insert_attempt, insert_connection
 from tests.test_clients_db import seed_client
 
 
@@ -223,7 +223,7 @@ def test_pending_disconnect_is_idempotent_and_refuses_reconnect(calendar_people:
         )
 
 
-def test_disconnect_retains_envelope_without_keys_and_keeps_private_values_out_of_outputs(
+def test_disconnect_keeps_the_token_erases_the_identity_without_keys_and_logs_neither(
     calendar_people: People, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     people = calendar_people
@@ -254,6 +254,7 @@ def test_disconnect_retains_envelope_without_keys_and_keeps_private_values_out_o
                 "id": connection,
             },
         )
+        db.execute(text(f"UPDATE google_calendar_connections SET {IDENTITY}"))
     with (
         monkeypatch.context() as unconfigured,
         caplog.at_level("DEBUG"),
@@ -276,9 +277,18 @@ def test_disconnect_retains_envelope_without_keys_and_keeps_private_values_out_o
             {"id": connection},
         ).one()
         kept = calendar_crypto.Envelope(*row)
+        identity = db.execute(
+            text("""
+            SELECT identity_key_id, identity_wrapped_dek, identity_wrap_nonce,
+                   identity_payload_nonce, identity_ciphertext
+            FROM google_calendar_connections WHERE id = :id
+            """),
+            {"id": connection},
+        ).one()
         with pytest.raises(ApiError) as refused:
             calendar_lifecycle.require_reconnect_allowed(db, people.a, worker)
     assert kept == envelope
+    assert tuple(identity) == (None,) * 5  # erased without the keyring (design §14)
     monkeypatch.setattr(calendar_crypto, "keyring", lambda: keys)
     assert calendar_crypto.decrypt(kept, binding) == values
     for value in (*values.values(), SecretStr("k" * 32)):
