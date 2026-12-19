@@ -588,6 +588,10 @@ def backfill(engine: Engine, since: datetime) -> int:
                     ("disabled", link.disconnected_at),
                     ("purged", link.revoked_at),
                 ]
+                # A revoked_at older than disconnected_at is an earlier generation's, kept on a row
+                # a restore brought back revoked (calendar_lifecycle.reapply_erasure): no purge.
+                if link.revoked_at is not None and link.revoked_at < link.disconnected_at:
+                    steps.pop()
                 for phase, at in steps:
                     if at is not None and at >= since:
                         queued += enqueue_calendar(

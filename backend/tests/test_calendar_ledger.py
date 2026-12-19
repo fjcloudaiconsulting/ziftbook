@@ -270,7 +270,7 @@ def test_the_reset_keeps_other_states_and_makes_revocation_due(
 # then take generations the ledger already names, and a later restore would refuse the run or drop
 # a token Google never revoked), and a lost grant reported as done. The row takes the ledger's
 # generation; a disabled entry with no purge is unrevocable, logged by connection for §7's
-# escalation; with its purge it is done.
+# escalation; with its purge it is done. Its times move with it: backfill ledgers no false purge.
 @pytest.mark.parametrize("with_purge", [False, True])
 def test_a_restored_revoked_row_takes_the_ledger_s_generation(
     calendar_people: People,
@@ -305,6 +305,23 @@ def test_a_restored_revoked_row_takes_the_ledger_s_generation(
     assert (lost in caplog.text) is not with_purge
     assert last_reapply(migrate_engine)["calendar"] == (
         counts(entries=2, already=2) if with_purge else counts(entries=1, unrevocable=1)
+    )
+
+    # A backfill reaching gen 2's revocation ledgers no purge of gen 4 unless Google confirmed one:
+    # a false purged(4) would turn the next restore's unrevocable into already, silently.
+    since = datetime.now(UTC) - timedelta(hours=3)
+    assert ledger.main(["backfill", "--since", since.isoformat()]) == 0
+    with migrate_engine.begin() as conn:
+        queued = conn.execute(
+            text("""
+            SELECT payload ->> 'phase' AS phase, (payload ->> 'generation')::int AS generation
+            FROM jobs WHERE kind = 'erasure.ledger' AND completed_at IS NULL
+              AND payload ->> 'connection_id' = :id
+            """),
+            {"id": str(connection)},
+        ).all()
+    assert sorted(map(tuple, queued)) == (
+        [("disabled", 4), ("purged", 4)] if with_purge else [("disabled", 4)]
     )
 
 

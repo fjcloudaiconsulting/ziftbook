@@ -409,7 +409,10 @@ revocation, the token gone. `disabled` is never proof that Google revoked anythi
   and `reapply` tell links on one row apart by it. The revoke task writes `purged` with the row's `revoked_at`, at
   the generation it revoked, in the transaction that sets `revoked`. A reconnect re-enqueues the old generation's
   steps in its own transaction before it clears `disconnected_at` and `revoked_at` (the job keys make a repeat a
-  no-op): backfill reads those columns, and a live row has neither.
+  no-op): backfill reads those columns, and a live row has neither. A `revoked_at` older than `disconnected_at` is
+  an earlier generation's (a row restored revoked, moved to the ledger's generation): backfill ledgers no purge
+  for it. The disconnect route and a member removal with a live link call `ledger.require()` first, as every
+  client erasure route does (slice 6).
 - New payload, existing job kind: a worker older than this cannot write a calendar entry (the job gives up, and
   backfill re-queues it). No live link exists before release B (design §8), which waits until every worker is newer.
 

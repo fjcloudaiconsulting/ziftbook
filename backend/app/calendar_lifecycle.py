@@ -162,17 +162,30 @@ def reapply_erasure(
         return "absent"
     if row.generation > generation:
         return "already"
+    link = {"tenant": tenant_id, "connection": connection_id, "at": at}
     if row.state == "revoked":
-        if row.generation == generation:
-            return "already"
-        db.execute(
-            text("""
-            UPDATE google_calendar_connections SET generation = :generation
-            WHERE tenant_id = :tenant AND id = :connection
-            """),
-            {"tenant": tenant_id, "connection": connection_id, "generation": generation},
-        )
-        return "unrevocable" if phase == "disabled" else "already"
+        # The step's times go with the generation: backfill reads them (a revoked_at older than
+        # disconnected_at is no revocation of this generation, and backfill ledgers none).
+        if row.generation < generation:
+            db.execute(
+                text("""
+                UPDATE google_calendar_connections
+                SET generation = :generation, disconnected_at = :at,
+                    revoked_at = CASE WHEN :purged THEN :at ELSE revoked_at END
+                WHERE tenant_id = :tenant AND id = :connection
+                """),
+                {**link, "generation": generation, "purged": phase == "purged"},
+            )
+            return "unrevocable" if phase == "disabled" else "already"
+        if phase == "purged":  # Google confirmed it after all: its purged entry, after disabled
+            db.execute(
+                text("""
+                UPDATE google_calendar_connections SET revoked_at = :at
+                WHERE tenant_id = :tenant AND id = :connection AND revoked_at < disconnected_at
+                """),
+                link,
+            )
+        return "already"
     done: Reapplied = "already"
     if row.generation < generation or row.state != "revocation_pending":
         _forget_attempts(db, tenant_id, row.member_id)
@@ -188,7 +201,7 @@ def reapply_erasure(
                 lease_sequence = lease_sequence + 1
             WHERE tenant_id = :tenant AND id = :connection
             """),
-            {"tenant": tenant_id, "connection": connection_id, "at": at},
+            link,
         )
         done = "purged"
     return done
