@@ -3694,6 +3694,29 @@ def test_calendar_downgrade_refuses_to_destroy_credentials(
         command.upgrade(cfg, "head")
 
 
+def test_calendar_identity_downgrade_refuses_to_drop_an_identity(
+    people: People, migrate_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.test_calendar_db import IDENTITY, insert_connection
+
+    cfg = lock_timeout_config(monkeypatch)
+    module = migration("0115_calendar_identity_envelope.py")
+    member = member_id(people.a, people.only_a)
+    with tenant_context(people.a) as conn:
+        connection = insert_connection(conn, people.a, member, people.only_a)
+        conn.execute(text(f"UPDATE google_calendar_connections SET {IDENTITY}"))
+    try:
+        with pytest.raises(DBAPIError, match="calendar identities must be empty"):
+            command.downgrade(cfg, module.down_revision)
+        with tenant_context(people.a) as conn:
+            kept = "SELECT id FROM google_calendar_connections WHERE identity_key_id IS NOT NULL"
+            assert conn.scalar(text(kept)) == connection
+    finally:
+        with tenant_context(people.a) as conn:
+            conn.execute(text("DELETE FROM google_calendar_connections"))
+        command.upgrade(cfg, "head")
+
+
 HISTORY_COLUMNS = text("SELECT * FROM own_bookings(NULL, NULL, NULL, 1)")
 HISTORY_COLUMNS_0058 = [
     "business_name",

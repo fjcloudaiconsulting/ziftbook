@@ -77,13 +77,15 @@ def _disable(db: Session, tenant_id: UUID, member_id: UUID) -> DisconnectResult:
     if connection.state == "revocation_pending":
         return DisconnectResult("revocation_pending")
 
-    # The envelope and its immutable encryption generation still bind the revocation credential.
-    # shortcut: 3b NULLs the calendar-identity envelope here (§14)
+    # The token envelope and its immutable encryption generation still bind the revocation
+    # credential. The identity envelope goes now, without keys (design §14).
     link = {**member, "connection": connection.id}
     db.execute(
         text("""
         UPDATE google_calendar_connections
         SET state = 'revocation_pending', disconnected_at = now(), next_revoke_at = now(),
+            identity_key_id = NULL, identity_wrapped_dek = NULL, identity_wrap_nonce = NULL,
+            identity_payload_nonce = NULL, identity_ciphertext = NULL,
             generation = generation + 1, lease_sequence = lease_sequence + 1,
             lease_id = NULL, lease_until = NULL, next_sync_at = NULL,
             scheduling_state = 'runnable', park_reason = NULL, recheck_at = NULL,
