@@ -12,7 +12,7 @@ overrides:
   # The schema parser pins js-yaml 4.2.0. Use a patched 4.x release for Dependabot alerts 1, 2, and 3.
   "@hey-api/json-schema-ref-parser>js-yaml@4.2.0": "^4.3.2"
   # Hey API Shared pins cross-spawn 7.0.6. Use a patched 7.x release for Dependabot alerts 13, 15, and 16.
-  "@hey-api/shared>cross-spawn@7.0.6": "7.1.2"
+  "@hey-api/shared>cross-spawn@7.0.6": "8.0.0"
   # TypeScript ESTree requires minimatch 10.x. Use a patched release for Dependabot alerts 12 and 14.
   "@typescript-eslint/typescript-estree>minimatch@^10.0.0": "11.0.13"
   # semver has a ReDoS in range parsing (GHSA-rfgr-cjwv-66j6), fixed in 6.3.2 and 7.8.6. Hey API Shared pins 7.8.4; Babel resolves 6.3.1.
