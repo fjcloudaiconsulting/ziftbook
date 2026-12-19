@@ -398,6 +398,13 @@ object per erasure in a dedicated bucket (`ZIF_ERASURE_LEDGER_*`), keyed
 `erasures/<yyyy>/<mm>/<dd>/<erased_at>-client-<client id>.json`, holding `v`, `kind`, `tenant_id`, `client_id` and
 `erased_at` and nothing else: never a name, an address or anything a person typed.
 
+A Google Calendar link (ZIF-65) is ledgered the same way, one object per step, never overwritten:
+`erasures/<yyyy>/<mm>/<dd>/<at>-calendar_connection-<connection id>-<generation>-<phase>.json`, holding `v`, `kind`,
+`tenant_id`, `connection_id`, `generation`, `phase` and `erased_at`. `disabled` is the disconnection (or the member's
+removal): busy times and the account identity erased, the refresh token kept to revoke it at Google
+(`calendar_lifecycle._disable` calls `ledger.enqueue_calendar` in its transaction). `purged` is Google's confirmed
+revocation, the token gone. `disabled` is never proof that Google revoked anything.
+
 - An erasure calls `ledger.enqueue(db, tenant_id, client_id, erased_at)` in its own transaction (an outbox: the entry
   exists only for an erasure that committed). The worker's `erasure.ledger` job writes the entry. The key is
   deterministic and the write is conditional, so a repeat, a racing run, or the bucket lock refusing an overwrite is
@@ -475,7 +482,17 @@ Mandatory for every restore of the production or staging database. Skipping step
      `reapplied`, `already_erased`, `absent`, `cancelled`, `skipped` and `paid_ended`. Check that the bucket is the
      environment's, and that `entries` is the number of objects the ledger holds (`aws s3 ls --recursive
      --endpoint-url <the S3 endpoint> --profile <read-only> s3://<bucket>/erasures/`)
-     whose time, in the key, is at or after `--since` (all of them without it), less the skipped among those.
+     whose time, in the key, is at or after `--since` (all of them without it), less the skipped among those:
+     `entries` counts the client entries, `calendar.entries` the calendar ones.
+   - Calendar entries come after the clients, in time order, each under its business's booking lock. A link the
+     restore brought back live goes to `revocation_pending` at the ledger's generation, its busy times, identity and
+     OAuth attempts erased and its revocation due; a `purged` entry also drops the refresh token (`revoked`). A row
+     already at a later generation is a later link and is left alone. Entries that contradict each other (one link
+     in two businesses, purged before it was disabled) are refused by name, as an unreadable one. The window check
+     also wants the listing to hold one of the disconnections the restored database records in it.
+   - Every link left is reset: a `fresh` one goes `stale` (a snapshot as old as the backup must not reopen booking),
+     leases are dropped, and every sync and revocation is due. `calendar` in the `erasures reapplied` line counts
+     `disabled`, `purged`, `already`, `absent` and `restaled`.
 4. Start the worker (settle runs the refunds and releases), then the API.
 5. Resolve every held refund. Settle never pays a booking that a reapply ended, and that was charged before the
    erasure, more than Stripe already shows, because a restore can lose how it really ended: the client's own

@@ -48,6 +48,8 @@ from tests.test_client_erasure_db import (
 from tests.test_erased_client_reads import client_of
 
 BUCKET = "ziftbook-erasures"
+# A reapply's calendar counts with no calendar link anywhere.
+NO_CALENDAR = {"entries": 0, "disabled": 0, "purged": 0, "already": 0, "absent": 0, "restaled": 0}
 
 
 @contextmanager
@@ -326,6 +328,7 @@ def test_a_restored_backup_is_erased_again_and_refunds_nothing_twice(
             "cancelled": 1,
             "paid_ended": 1,
             "skipped": [],
+            "calendar": NO_CALENDAR,
         }
         restored_migrate.dispose()
 
@@ -385,6 +388,7 @@ def test_a_second_reapply_changes_nothing(
         "cancelled": 0,
         "paid_ended": 0,
         "skipped": [],
+        "calendar": NO_CALENDAR,
     }
 
 

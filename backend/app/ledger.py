@@ -10,6 +10,9 @@ only for an erasure that committed; the worker writes it (record).
     python -m app.ledger reapply [--since <ISO time>] --reason "<ticket id>" [--skip-key <key>]...
     python -m app.ledger backfill --since <ISO time>
 
+Calendar links (ZIF-65, design §7) are ledgered too: CalendarEntry, one object per step (disabled,
+purged) of a link's disconnection, enqueued by enqueue_calendar in calendar_lifecycle's transaction.
+
 reapply erases again, after a restore, every client the ledger lists (from --since on, the restore
 point minus an hour, when given), with the ledger's read-only credentials. It connects as
 ziftbook_migrate (ZIF_MIGRATE_DATABASE_URL), from the migrations image, as app.admin does, before
@@ -18,6 +21,8 @@ was to do; 1 when nothing was applied: a refusal (an entry it cannot apply, a li
 none of the database's erasures, another run or the API connected), logged ERROR, or any other
 error, logged CRITICAL; 2 on a usage error (a --since after the restored data, a --skip-key that
 names nothing, missing settings).
+
+It then brings every calendar link the ledger lists to its step, and makes every other link stale.
 
 backfill queues the worker to write the entries the ledger is missing (an erasure.ledger job that
 gave up), from the live database; it needs no ledger key. Same connection and exit codes.
@@ -32,7 +37,7 @@ import re
 import sys
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -40,7 +45,7 @@ from sqlalchemy import Engine, create_engine, text
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import NullPool
 
-from app import admin, bookings, erasure_holds, jobs, logs, payments, storage
+from app import admin, bookings, calendar_lifecycle, erasure_holds, jobs, logs, payments, storage
 from app.config import LOCAL_HOSTS, LedgerBucketSettings, LedgerSettings, MailSettings
 from app.db import join_tenant
 from app.errors import ApiError
@@ -66,10 +71,7 @@ class Entry:
         # An account deletion's entry comes with it (ZIF-58 PR 8), and with its re-apply.
         if data["kind"] != "client":
             raise ValueError("not a client erasure")
-        erased_at = datetime.fromisoformat(data["erased_at"])
-        if erased_at.tzinfo is None:
-            raise ValueError("an erasure time without a time zone")
-        return cls(UUID(data["tenant_id"]), UUID(data["client_id"]), erased_at.astimezone(UTC))
+        return cls(UUID(data["tenant_id"]), UUID(data["client_id"]), _aware(data["erased_at"]))
 
     @property
     def key(self) -> str:
@@ -87,6 +89,77 @@ class Entry:
                 "erased_at": self.erased_at.isoformat(),
             }
         ).encode()
+
+
+def _aware(value: str) -> datetime:
+    erased_at = datetime.fromisoformat(value)
+    if erased_at.tzinfo is None:
+        raise ValueError("an erasure time without a time zone")
+    return erased_at.astimezone(UTC)
+
+
+Phase = Literal["disabled", "purged"]
+
+
+@dataclass(frozen=True)
+class CalendarEntry:
+    """One calendar link's erasure step (design §7): which link of which business, at which
+    generation, how far it got, and when. disabled: disconnected, its busy times and account
+    identity erased, the refresh token kept to revoke it at Google; purged: Google confirmed the
+    revocation and the token went. Each phase is an object of its own, never overwritten. Ids, a
+    number and a time only, like Entry."""
+
+    tenant_id: UUID
+    connection_id: UUID
+    generation: int
+    phase: Phase
+    erased_at: datetime
+
+    @classmethod
+    def parse(cls, data: dict[str, Any]) -> CalendarEntry:
+        """As Entry.parse, for a calendar_connection entry."""
+        if data["kind"] != "calendar_connection":
+            raise ValueError("not a calendar erasure")
+        generation, phase = data["generation"], data["phase"]
+        if type(generation) is not int or not 1 <= generation < 2**63:
+            raise ValueError("a calendar generation that is not one")
+        if phase not in ("disabled", "purged"):
+            raise ValueError("an unknown calendar erasure phase")
+        return cls(
+            UUID(data["tenant_id"]),
+            UUID(data["connection_id"]),
+            generation,
+            phase,
+            _aware(data["erased_at"]),
+        )
+
+    @property
+    def key(self) -> str:
+        at = self.erased_at
+        return (
+            f"erasures/{at:%Y/%m/%d}/{at:%Y%m%dT%H%M%S.%f}Z-calendar_connection-"
+            f"{self.connection_id}-{self.generation}-{self.phase}.json"
+        )
+
+    def payload(self) -> dict[str, Any]:
+        return {
+            "kind": "calendar_connection",
+            "tenant_id": str(self.tenant_id),
+            "connection_id": str(self.connection_id),
+            "generation": self.generation,
+            "phase": self.phase,
+            "erased_at": self.erased_at.isoformat(),
+        }
+
+    def body(self) -> bytes:
+        return json.dumps({"v": 1, **self.payload()}).encode()
+
+
+def parse(data: dict[str, Any]) -> Entry | CalendarEntry:
+    """Either kind of entry, by its kind. Raises as Entry.parse does."""
+    if data["kind"] == "calendar_connection":
+        return CalendarEntry.parse(data)
+    return Entry.parse(data)
 
 
 def require() -> None:
@@ -126,11 +199,39 @@ def enqueue(
     )
 
 
+def enqueue_calendar(
+    db: Session,
+    tenant_id: UUID,
+    connection_id: UUID,
+    generation: int,
+    phase: Phase,
+    at: datetime,
+    *,
+    backfill: str = "",
+) -> bool:
+    """enqueue, for a calendar link's erasure step: in the step's own transaction."""
+    entry = CalendarEntry(tenant_id, connection_id, generation, phase, at.astimezone(UTC))
+    again = f":backfill:{backfill}" if backfill else ""
+    return jobs.enqueue(
+        db,
+        "erasure.ledger",
+        f"erasure.ledger:{tenant_id}:calendar_connection:{connection_id}:{generation}:{phase}"
+        + again,
+        entry.payload(),
+        tenant_id=tenant_id,
+    )
+
+
 def record(job: Job) -> None:
     """The erasure.ledger job: write the entry, once. Already there is done."""
-    entry = Entry.parse(job.payload)
+    entry = parse(job.payload)
     written = storage.ledger_write(entry.key, entry.body())
-    logger.info("erasure ledgered", extra={"client_id": str(entry.client_id), "written": written})
+    ids = (
+        {"client_id": str(entry.client_id)}
+        if isinstance(entry, Entry)
+        else {"connection_id": str(entry.connection_id), "phase": entry.phase}
+    )
+    logger.info("erasure ledgered", extra={**ids, "written": written})
 
 
 class Refused(Exception):
@@ -144,7 +245,10 @@ class Refused(Exception):
 
 # A key that holds ids and a time only, as Entry.key builds it: logged and audited as it is. Any
 # other key (anyone with the writing key can name an object anything) by its hash.
-SAFE_KEY = re.compile(r"erasures/\d{4}/\d{2}/\d{2}/\d{8}T\d{6}\.\d{6}Z-client-[0-9a-f-]{36}\.json")
+SAFE_KEY = re.compile(
+    r"erasures/\d{4}/\d{2}/\d{2}/\d{8}T\d{6}\.\d{6}Z-(?:client-[0-9a-f-]{36}|"
+    r"calendar_connection-[0-9a-f-]{36}-\d{1,19}-(?:disabled|purged))\.json"
+)
 # An entry dated later than this is refused: an erasure cannot have happened in the future.
 SKEW = timedelta(minutes=5)
 
@@ -155,14 +259,16 @@ def name_of(key: str) -> str:
 
 def read(
     since: datetime | None, skip: frozenset[str] = frozenset()
-) -> tuple[list[Entry], list[str]]:
+) -> tuple[list[Entry | CalendarEntry], list[str]]:
     """The ledger's entries from since on (all of them without), oldest first, and the names of
     those skipped. An entry it cannot apply (unreadable, of an unknown version or kind, its body
     not the entry its key names, or dated in the future) refuses the run, each by name, so the
     operator can inspect it and pass it with --skip-key."""
     start = "erasures/" if since is None else f"erasures/{since.astimezone(UTC):%Y/%m/%d}/"
     latest = datetime.now(UTC) + SKEW
-    entries, skipped, refused = [], [], []
+    entries: list[Entry | CalendarEntry] = []
+    skipped: list[str] = []
+    refused: list[str] = []
     for key, raw in storage.ledger_entries(start):
         name = name_of(key)
         if name in skip:
@@ -172,7 +278,7 @@ def read(
             data = json.loads(raw)
             if data.get("v") != 1:
                 raise ValueError("a ledger entry of an unknown version")
-            entry = Entry.parse(data)
+            entry = parse(data)
             if entry.key != key or entry.erased_at > latest:
                 raise ValueError("a ledger entry that is not the erasure its key names")
         except ValueError, KeyError, TypeError, AttributeError:
@@ -180,6 +286,7 @@ def read(
             continue
         if since is None or entry.erased_at >= since:
             entries.append(entry)
+    refused += _contradictions([e for e in entries if isinstance(e, CalendarEntry)])
     if unused := skip - set(skipped):
         raise Refused("reapply refused: a --skip-key names no ledger entry", 2, keys=sorted(unused))
     if refused:
@@ -192,6 +299,27 @@ def read(
             refused=len(refused),
         )
     return sorted(entries, key=lambda entry: entry.erased_at), skipped
+
+
+def _contradictions(entries: list[CalendarEntry]) -> list[str]:
+    """The names of calendar entries that cannot all be true: one link in two businesses, or a
+    link purged before it was disabled. Fail closed: refused, each by name, as an unreadable one."""
+    tenants: dict[UUID, set[UUID]] = {}
+    disabled: dict[tuple[UUID, int], datetime] = {}
+    for entry in entries:
+        tenants.setdefault(entry.connection_id, set()).add(entry.tenant_id)
+        if entry.phase == "disabled":
+            disabled[entry.connection_id, entry.generation] = entry.erased_at
+    return [
+        name_of(entry.key)
+        for entry in entries
+        if len(tenants[entry.connection_id]) > 1
+        or (
+            entry.phase == "purged"
+            and entry.erased_at
+            < disabled.get((entry.connection_id, entry.generation), entry.erased_at)
+        )
+    ]
 
 
 # What the restored database holds: its newest record of anything (a restore point is no later),
@@ -207,25 +335,39 @@ SELECT greatest((SELECT max(created_at) FROM bookings WHERE tenant_id = :tenant_
                 (SELECT max(erased_at) FROM clients WHERE tenant_id = :tenant_id))
 """)
 ERASED_FROM = text("SELECT id FROM clients WHERE tenant_id = :tenant_id AND erased_at >= :since")
+# A disconnected link keeps its generation and disconnected_at (a live one has none: 0109's CHECK).
+DISCONNECTED_FROM = text("""
+SELECT id, generation FROM google_calendar_connections
+WHERE tenant_id = :tenant_id AND disconnected_at >= :since
+""")
 # The ledger's retention (CONTRIBUTING "The erasure ledger": the bucket lock): every erasure the
 # restored database records from this long ago on is still in a right ledger.
 RETENTION = timedelta(days=14)
 
 
-def check_window(engine: Engine, since: datetime | None, entries: list[Entry]) -> None:
+def check_window(
+    engine: Engine, since: datetime | None, entries: list[Entry | CalendarEntry]
+) -> None:
     """Refuse a --since later than everything the restored database holds (it would skip the
     erasures between the real restore point and it), and a listing that holds none of the
     erasures the database itself records in the window (from --since, or over the ledger's
-    retention without it): a wrong bucket or key, another environment's included."""
+    retention without it): a wrong bucket or key, another environment's included. Clients and
+    calendar links each: a listing with clients only says nothing of the calendar."""
     window = since or datetime.now(UTC) - RETENTION
     with Session(engine) as session, session.begin():
         session.execute(text("SET LOCAL app.audit_review = 'on'"))
         newest = [session.scalar(NEWEST_GLOBAL)]
         erased: set[UUID] = set()
+        disconnected: set[tuple[UUID, UUID, int]] = set()
         for tenant_id in session.scalars(text("SELECT id FROM tenants")).all():
             join_tenant(session, tenant_id)
+            within = {"tenant_id": tenant_id, "since": window}
             newest.append(session.scalar(NEWEST_IN_BUSINESS, {"tenant_id": tenant_id}))
-            erased |= set(session.scalars(ERASED_FROM, {"tenant_id": tenant_id, "since": window}))
+            erased |= set(session.scalars(ERASED_FROM, within))
+            disconnected |= {
+                (tenant_id, row.id, row.generation)
+                for row in session.execute(DISCONNECTED_FROM, within)
+            }
     latest = max((at for at in newest if at is not None), default=None)
     if since is not None and (latest is None or since > latest):
         raise Refused(
@@ -234,7 +376,21 @@ def check_window(engine: Engine, since: datetime | None, entries: list[Entry]) -
             2,
             newest=latest.isoformat() if latest else None,
         )
-    if erased and not erased & {entry.client_id for entry in entries}:
+    links = {
+        (entry.tenant_id, entry.connection_id, entry.generation)
+        for entry in entries
+        if isinstance(entry, CalendarEntry)
+    }
+    if disconnected and not disconnected & links:
+        raise Refused(
+            "reapply refused: the ledger lists none of the calendar disconnections the database"
+            " records in the window; check the bucket and its key",
+            1,
+            disconnected=len(disconnected),
+            bucket=LedgerSettings().erasure_ledger_bucket,
+        )
+    clients = {entry.client_id for entry in entries if isinstance(entry, Entry)}
+    if erased and not erased & clients:
         raise Refused(
             "reapply refused: the ledger lists none of the erasures the database records in the"
             " window; check the bucket and its key",
@@ -277,7 +433,11 @@ def reapply(
     # Before the transaction: no outbound call under a booking lock.
     entries, skipped = read(since, skip)
     check_window(engine, since, entries)
-    counts = {"entries": len(entries), "reapplied": 0, "already_erased": 0, "absent": 0}
+    calendar_entries = [entry for entry in entries if isinstance(entry, CalendarEntry)]
+    clients = [entry for entry in entries if isinstance(entry, Entry)]
+    counts = {"entries": len(clients), "reapplied": 0, "already_erased": 0, "absent": 0}
+    calendar = {"entries": len(calendar_entries), "disabled": 0, "purged": 0, "already": 0}
+    calendar |= {"absent": 0, "restaled": 0}
     cancelled = 0
     paid_ended: list[str] = []  # settle pays these no more than Stripe shows (payments._refund)
     # shortcut: one transaction holds one booking lock per business it touches; past roughly
@@ -292,7 +452,7 @@ def reapply(
                 1,
                 sessions=connected,
             )
-        for entry in entries:
+        for entry in clients:
             join_tenant(session, entry.tenant_id)
             session.execute(bookings.LOCK, {"key": bookings.LOCK_KEY})  # first, as every writer
             row = session.execute(
@@ -328,6 +488,23 @@ def reapply(
             erasure_holds.enqueue_purge(session, entry.tenant_id, entry.client_id, erased_at)
             counts["reapplied"] += 1
             cancelled += len(ended)
+        # In time order, so a link's earlier generation is purged before a later one disables it.
+        # No membership lock (CONTRIBUTING "Bookings" order): nothing else is connected (OTHERS).
+        for link in calendar_entries:
+            join_tenant(session, link.tenant_id)
+            session.execute(bookings.LOCK, {"key": bookings.LOCK_KEY})
+            done = calendar_lifecycle.reapply_erasure(
+                session,
+                link.tenant_id,
+                link.connection_id,
+                link.generation,
+                link.phase,
+                link.erased_at,
+            )
+            calendar[done] += 1
+        for tenant_id in session.scalars(text("SELECT id FROM tenants")).all():
+            join_tenant(session, tenant_id)
+            calendar["restaled"] += calendar_lifecycle.restale(session, tenant_id)
         admin.record(
             session,
             None,
@@ -339,6 +516,7 @@ def reapply(
                 "cancelled": cancelled,
                 "paid_ended": len(paid_ended),
                 "skipped": skipped,
+                "calendar": calendar,
                 **counts,
             },
         )
@@ -350,6 +528,7 @@ def reapply(
             "cancelled": cancelled,
             "paid_ended": paid_ended,
             "skipped": skipped,
+            "calendar": calendar,
             **counts,
         },
     )
@@ -358,6 +537,10 @@ def reapply(
 
 ERASED_SINCE = text("""
 SELECT id, erased_at FROM clients WHERE tenant_id = :tenant_id AND erased_at >= :since
+""")
+DISCONNECTED_SINCE = text("""
+SELECT id, generation, disconnected_at, revoked_at FROM google_calendar_connections
+WHERE tenant_id = :tenant_id AND (disconnected_at >= :since OR revoked_at >= :since)
 """)
 
 
@@ -376,6 +559,20 @@ def backfill(engine: Engine, since: datetime) -> int:
             rows = session.execute(ERASED_SINCE, {"tenant_id": tenant_id, "since": since}).all()
             for row in rows:
                 queued += enqueue(session, tenant_id, row.id, row.erased_at, backfill=run)
+            # The row is the step's lasting record: disconnected_at and revoked_at outlive the
+            # credential, never the audit events.
+            for link in session.execute(
+                DISCONNECTED_SINCE, {"tenant_id": tenant_id, "since": since}
+            ).all():
+                steps: list[tuple[Phase, datetime | None]] = [
+                    ("disabled", link.disconnected_at),
+                    ("purged", link.revoked_at),
+                ]
+                for phase, at in steps:
+                    if at is not None and at >= since:
+                        queued += enqueue_calendar(
+                            session, tenant_id, link.id, link.generation, phase, at, backfill=run
+                        )
     logger.info("ledger backfill queued", extra={"queued": queued})
     return 0
 
