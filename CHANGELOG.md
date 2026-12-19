@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.49.0](https://github.com/fjcloudaiconsulting/ziftbook/compare/v0.48.0...v0.49.0) (2026-12-19)
+
+
+### Features
+
+* **backend:** calendar account identity in its own envelope, erased at disconnect (ZIF-65) ([#512](https://github.com/fjcloudaiconsulting/ziftbook/issues/512)) ([f454f12](https://github.com/fjcloudaiconsulting/ziftbook/commit/f454f1247d600bbf851c48b4667e56ac1578ca5d))
+* **backend:** calendar disconnections in the erasure ledger, reapplied after a restore (ZIF-65) ([#514](https://github.com/fjcloudaiconsulting/ziftbook/issues/514)) ([4ac76f3](https://github.com/fjcloudaiconsulting/ziftbook/commit/4ac76f3471e618a52d0504b7f26683f8b5a86e0f))
+
+
+### Bug Fixes
+
+* **deps:** patch semver ReDoS (GHSA-rfgr-cjwv-66j6) in frontend and landing ([#511](https://github.com/fjcloudaiconsulting/ziftbook/issues/511)) ([7f233af](https://github.com/fjcloudaiconsulting/ziftbook/commit/7f233af377f32ae9f6eaf5de3cb5e9e21659077c))
+* **deps:** update dependency fastapi to v0.168.0 ([#506](https://github.com/fjcloudaiconsulting/ziftbook/issues/506)) ([85526d5](https://github.com/fjcloudaiconsulting/ziftbook/commit/85526d5915a48a792769e5641663c9dcf75a8bbc))
+* **deps:** update dependency uvicorn to v0.57.0 ([#507](https://github.com/fjcloudaiconsulting/ziftbook/issues/507)) ([d75dbe8](https://github.com/fjcloudaiconsulting/ziftbook/commit/d75dbe81fb432cc946f355b1f21903053cf61f3c))
+* **deps:** update npm non-major ([#502](https://github.com/fjcloudaiconsulting/ziftbook/issues/502)) ([f01a55d](https://github.com/fjcloudaiconsulting/ziftbook/commit/f01a55de2f7b020aa5ed3891308de7c7cfac2ad3))
+* **deps:** update opentelemetry to v1.46.1 ([#508](https://github.com/fjcloudaiconsulting/ziftbook/issues/508)) ([70ffb18](https://github.com/fjcloudaiconsulting/ziftbook/commit/70ffb18835a116721b3de31ecb59bafec1390f83))
+* **deps:** update python non-major ([#503](https://github.com/fjcloudaiconsulting/ziftbook/issues/503)) ([d985684](https://github.com/fjcloudaiconsulting/ziftbook/commit/d9856845b650f3604234b512385730ec6f816659))
+
 ## [0.48.0](https://github.com/fjcloudaiconsulting/ziftbook/compare/v0.47.2...v0.48.0) (2026-12-14)
 
 
