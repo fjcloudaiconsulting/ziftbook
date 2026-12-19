@@ -132,7 +132,7 @@ def _tombstone(
     return row
 
 
-Reapplied = Literal["absent", "already", "disabled", "purged"]
+Reapplied = Literal["absent", "already", "disabled", "purged", "unrevocable"]
 
 
 def reapply_erasure(
@@ -147,7 +147,9 @@ def reapply_erasure(
     under the caller's booking lock, with the API and the worker stopped. disabled: tombstoned at
     that generation, the revocation due again (never proof that Google revoked it); purged: the
     revocation credential is gone too. A newer generation is a later link on the row: untouched.
-    Relies on every move back to a live state taking a new generation (slice 6)."""
+    A row restored already revoked has no credential at all: it takes the ledger's generation, so
+    none is used twice, and a disabled entry for it is unrevocable (the token was never in the
+    backup). Every move back to a live state takes a new generation (0116 enforces it)."""
     row = db.execute(
         text("""
         SELECT member_id, state, generation FROM google_calendar_connections
@@ -158,8 +160,19 @@ def reapply_erasure(
     ).one_or_none()
     if row is None:
         return "absent"
-    if row.generation > generation or row.state == "revoked":
+    if row.generation > generation:
         return "already"
+    if row.state == "revoked":
+        if row.generation == generation:
+            return "already"
+        db.execute(
+            text("""
+            UPDATE google_calendar_connections SET generation = :generation
+            WHERE tenant_id = :tenant AND id = :connection
+            """),
+            {"tenant": tenant_id, "connection": connection_id, "generation": generation},
+        )
+        return "unrevocable" if phase == "disabled" else "already"
     done: Reapplied = "already"
     if row.generation < generation or row.state != "revocation_pending":
         _forget_attempts(db, tenant_id, row.member_id)

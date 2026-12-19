@@ -16,7 +16,8 @@ from app import calendar_lifecycle, ledger, storage
 from app.auth import SignedIn
 from app.db import tenant_context
 from app.jobs import Job
-from tests.conftest import People, member_id, migrate_tenant_context
+from app.main import create_app
+from tests.conftest import People, member_id, migrate_tenant_context, signed_in
 from tests.test_booking_payments_api import run
 from tests.test_calendar_db import IDENTITY, google_block, insert_attempt, insert_connection
 from tests.test_calendar_db import calendar_people as calendar_people
@@ -76,7 +77,8 @@ def link(migrate_engine: Engine, people: People, connection: uuid.UUID) -> Any:
 
 
 def counts(**changed: int) -> dict[str, int]:
-    zero = {"entries": 0, "disabled": 0, "purged": 0, "already": 0, "absent": 0, "restaled": 0}
+    zero = {"entries": 0, "disabled": 0, "purged": 0, "already": 0, "absent": 0}
+    zero |= {"unrevocable": 0, "restaled": 0}
     return zero | changed
 
 
@@ -105,6 +107,23 @@ def test_a_disconnection_is_ledgered_by_the_worker(
         "erased_at": at.astimezone(UTC).isoformat(),
     }
     assert ledger.name_of(entry.key) == entry.key  # ids and a time: logged as it is
+
+
+# §7. FENCE. Wrong impl: a member removal that tombstones the link unrecorded (a restore would bring
+# it back). Removal shares the disconnection's transition, ledger job included.
+def test_a_member_removal_is_ledgered(
+    calendar_people: People, migrate_engine: Engine, ledger_bucket: S3Client
+) -> None:
+    people = calendar_people
+    connection = live_link(people, migrate_engine)
+    owner = signed_in(create_app(), people.a, people.both)
+    worker = member_id(people.a, people.only_a)
+    response = owner.request("DELETE", f"/api/members/{worker}", json={})
+    assert response.status_code == 204
+    run("erasure.ledger")
+    at = link(migrate_engine, people, connection).disconnected_at
+    entry = ledger.CalendarEntry(people.a, connection, 2, "disabled", at.astimezone(UTC))
+    assert stored(ledger_bucket) == {entry.key: entry.body()}
 
 
 # §7. FENCE. Wrong impls: a reapply that reads client entries only (the restored link syncs and
@@ -196,9 +215,102 @@ def test_a_restored_fresh_link_is_stale_until_it_syncs(
     assert last_reapply(migrate_engine)["calendar"] == counts(restaled=1)
 
 
+# §7. GUARD. (Disconnections seeded before the window: check_window wants the ledger to list any in
+# it.) The reset keeps every other state, a parked link parked, and makes a revocation that
+# was backing off due now: the restore may have lost the attempts that pushed it out.
+@pytest.mark.parametrize(
+    ("changes", "expected"),
+    [
+        (
+            "state = 'revocation_pending', disconnected_at = now() - interval '2 hours',"
+            " generation = 2,"
+            " next_revoke_at = now() + interval '1 hour'",
+            ("revocation_pending", True, None),
+        ),
+        ("state = 'reconnect_required'", ("reconnect_required", None, None)),
+        (
+            "scheduling_state = 'parked', park_reason = 'tenant', recheck_at = now()",
+            ("stale", None, "parked"),
+        ),
+    ],
+)
+def test_the_reset_keeps_other_states_and_makes_revocation_due(
+    calendar_people: People,
+    migrate_engine: Engine,
+    ledger_bucket: S3Client,
+    changes: str,
+    expected: tuple[Any, ...],
+) -> None:
+    people = calendar_people
+    connection = live_link(people, migrate_engine)
+    with migrate_tenant_context(migrate_engine, people.a) as conn:
+        identity = "identity_key_id = NULL, identity_wrapped_dek = NULL,"
+        identity += " identity_wrap_nonce = NULL, identity_payload_nonce = NULL,"
+        identity += " identity_ciphertext = NULL,"
+        conn.execute(
+            text(f"UPDATE google_calendar_connections SET {identity} {changes} WHERE id = :id"),
+            {"id": connection},
+        )
+    assert reapply(datetime.now(UTC) - timedelta(hours=1)) == 0
+    with migrate_tenant_context(migrate_engine, people.a) as conn:
+        after = conn.execute(
+            text("""
+            SELECT state, next_revoke_at <= now() AS revoke_due, lease_id,
+                   scheduling_state, park_reason
+            FROM google_calendar_connections WHERE id = :id
+            """),
+            {"id": connection},
+        ).one()
+    state, revoke_due, parked = expected
+    assert (after.state, after.revoke_due, after.lease_id) == (state, revoke_due, None)
+    assert after.scheduling_state == (parked or "runnable")
+
+
+# §7. FENCE. Wrong impls: a restored revoked row left at its older generation (a reconnect would
+# then take generations the ledger already names, and a later restore would refuse the run or drop
+# a token Google never revoked), and a lost grant reported as done. The row takes the ledger's
+# generation; a disabled entry with no purge is unrevocable, logged by connection for §7's
+# escalation; with its purge it is done.
+@pytest.mark.parametrize("with_purge", [False, True])
+def test_a_restored_revoked_row_takes_the_ledger_s_generation(
+    calendar_people: People,
+    migrate_engine: Engine,
+    ledger_bucket: S3Client,
+    caplog: pytest.LogCaptureFixture,
+    with_purge: bool,
+) -> None:
+    people = calendar_people
+    connection = live_link(people, migrate_engine)
+    with migrate_tenant_context(migrate_engine, people.a) as conn:
+        conn.execute(
+            text("""
+            UPDATE google_calendar_connections
+            SET state = 'revoked', disconnected_at = now() - interval '2 hours',
+                revoked_at = now() - interval '2 hours', generation = 2,
+                lease_id = NULL, lease_until = NULL, key_id = NULL, wrapped_dek = NULL,
+                wrap_nonce = NULL, payload_nonce = NULL, ciphertext = NULL,
+                identity_key_id = NULL, identity_wrapped_dek = NULL, identity_wrap_nonce = NULL,
+                identity_payload_nonce = NULL, identity_ciphertext = NULL
+            WHERE id = :id
+            """),
+            {"id": connection},
+        )
+    entry = ledgered(people, connection, 4, "disabled", timedelta(minutes=5))
+    if with_purge:
+        ledgered(people, connection, 4, "purged", timedelta(minutes=4))
+    assert reapply(entry.erased_at - timedelta(hours=1)) == 0
+    after = link(migrate_engine, people, connection)
+    assert (after.state, after.generation) == ("revoked", 4)
+    lost = "calendar grant not revocable after a restore"
+    assert (lost in caplog.text) is not with_purge
+    assert last_reapply(migrate_engine)["calendar"] == (
+        counts(entries=2, already=2) if with_purge else counts(entries=1, unrevocable=1)
+    )
+
+
 # §7. FENCE. Wrong impls: contradictory entries applied anyway. One link in two businesses, or
 # purged before it was disabled, cannot both be true: refused by name, nothing applied (exit 1).
-@pytest.mark.parametrize("contradiction", ["two businesses", "purged first"])
+@pytest.mark.parametrize("contradiction", ["two businesses", "purged first", "purged twice"])
 def test_contradictory_calendar_entries_are_refused(
     calendar_people: People,
     migrate_engine: Engine,
@@ -212,8 +324,11 @@ def test_contradictory_calendar_entries_are_refused(
     if contradiction == "two businesses":
         other = ledger.CalendarEntry(people.b, connection, 3, "disabled", first.erased_at)
         storage.ledger_write(other.key, other.body())
-    else:
+    elif contradiction == "purged first":
         ledgered(people, connection, 2, "purged", timedelta(minutes=9))
+    else:
+        ledgered(people, connection, 2, "purged", timedelta(minutes=4))
+        ledgered(people, connection, 2, "purged", timedelta(minutes=3))
     assert reapply(first.erased_at - timedelta(hours=1)) == 1
     assert "ledger entry refused" in caplog.text
     assert link(migrate_engine, people, connection).state == "fresh"
@@ -261,12 +376,22 @@ def test_backfill_queues_a_link_s_steps(
         )
     assert ledger.main(["backfill", "--since", since.isoformat()]) == 0
     run("erasure.ledger")
-    phases = sorted(
-        json.loads(body)["phase"]
-        for body in stored(ledger_bucket).values()
-        if json.loads(body).get("connection_id") == str(connection)
-    )
-    assert phases == ["disabled", "purged"]
+    with migrate_tenant_context(migrate_engine, people.a) as conn:
+        row = conn.execute(
+            text("""
+            SELECT disconnected_at, revoked_at FROM google_calendar_connections WHERE id = :id
+            """),
+            {"id": connection},
+        ).one()
+    steps = [
+        ledger.CalendarEntry(people.a, connection, 2, "disabled", row.disconnected_at),
+        ledger.CalendarEntry(people.a, connection, 2, "purged", row.revoked_at),
+    ]
+    mine = {k for k in stored(ledger_bucket) if str(connection) in k}
+    assert mine == {step.key for step in steps}
+    assert ledger.main(["backfill", "--since", since.isoformat()]) == 0  # again: nothing new
+    run("erasure.ledger")
+    assert {k for k in stored(ledger_bucket) if str(connection) in k} == mine
 
 
 # §7. GUARD. A calendar entry that is not one (a generation that is not a positive integer, an

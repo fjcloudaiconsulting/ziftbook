@@ -405,6 +405,14 @@ removal): busy times and the account identity erased, the refresh token kept to 
 (`calendar_lifecycle._disable` calls `ledger.enqueue_calendar` in its transaction). `purged` is Google's confirmed
 revocation, the token gone. `disabled` is never proof that Google revoked anything.
 
+- A link's generation only goes forward, and a link goes live again only at a new one (0116's trigger): the ledger
+  and `reapply` tell links on one row apart by it. The revoke task writes `purged` with the row's `revoked_at`, at
+  the generation it revoked, in the transaction that sets `revoked`. A reconnect re-enqueues the old generation's
+  steps in its own transaction before it clears `disconnected_at` and `revoked_at` (the job keys make a repeat a
+  no-op): backfill reads those columns, and a live row has neither.
+- New payload, existing job kind: a worker older than this cannot write a calendar entry (the job gives up, and
+  backfill re-queues it). No live link exists before release B (design §8), which waits until every worker is newer.
+
 - An erasure calls `ledger.enqueue(db, tenant_id, client_id, erased_at)` in its own transaction (an outbox: the entry
   exists only for an erasure that committed). The worker's `erasure.ledger` job writes the entry. The key is
   deterministic and the write is conditional, so a repeat, a racing run, or the bucket lock refusing an overwrite is
@@ -489,10 +497,18 @@ Mandatory for every restore of the production or staging database. Skipping step
      OAuth attempts erased and its revocation due; a `purged` entry also drops the refresh token (`revoked`). A row
      already at a later generation is a later link and is left alone. Entries that contradict each other (one link
      in two businesses, purged before it was disabled) are refused by name, as an unreadable one. The window check
-     also wants the listing to hold one of the disconnections the restored database records in it.
-   - Every link left is reset: a `fresh` one goes `stale` (a snapshot as old as the backup must not reopen booking),
-     leases are dropped, and every sync and revocation is due. `calendar` in the `erasures reapplied` line counts
-     `disabled`, `purged`, `already`, `absent` and `restaled`.
+     also wants the listing to hold one of the disconnections the restored database records in it. A link purged twice is
+     a contradiction too; disabled twice is not (a purge reapplied without its `disabled` entry tombstones at the
+     purge's time, and a backfill then ledgers that time).
+   - A row the restore brought back already `revoked` takes the ledger's generation. With a `disabled` entry and no
+     `purged` one it is counted `unrevocable` and logged as ERROR `calendar grant not revocable after a restore`
+     (`connection`): that link's token was never in the backup, so Google may still hold the grant. The account
+     holder removes the app's access in their Google account (design §7's escalation). Any link connected after the
+     restore point is lost the same way, unrecorded: its member reconnects.
+   - Every link not revoked is then reset: a `fresh` one goes `stale` (a snapshot as old as the backup must not
+     reopen booking), leases are dropped, and every sync and revocation is due. `calendar` in the `erasures
+     reapplied` line counts `entries`, `disabled`, `purged`, `already`, `absent`, `unrevocable` and `restaled` (the
+     links reset, the ones just tombstoned included).
 4. Start the worker (settle runs the refunds and releases), then the API.
 5. Resolve every held refund. Settle never pays a booking that a reapply ended, and that was charged before the
    erasure, more than Stripe already shows, because a restore can lose how it really ended: the client's own

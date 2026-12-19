@@ -302,18 +302,25 @@ def read(
 
 
 def _contradictions(entries: list[CalendarEntry]) -> list[str]:
-    """The names of calendar entries that cannot all be true: one link in two businesses, or a
-    link purged before it was disabled. Fail closed: refused, each by name, as an unreadable one."""
+    """The names of calendar entries that cannot all be true: one link in two businesses, a link
+    purged twice, or purged before it was disabled. Fail closed: refused, each by name, as an
+    unreadable one. Two disabled entries can both be true: a purge reapplied without its disabled
+    entry tombstones at the purge's time, and a backfill then ledgers that time too."""
     tenants: dict[UUID, set[UUID]] = {}
     disabled: dict[tuple[UUID, int], datetime] = {}
+    purges: dict[tuple[UUID, int], int] = {}
     for entry in entries:
         tenants.setdefault(entry.connection_id, set()).add(entry.tenant_id)
+        step = (entry.connection_id, entry.generation)
         if entry.phase == "disabled":
-            disabled[entry.connection_id, entry.generation] = entry.erased_at
+            disabled[step] = min(entry.erased_at, disabled.get(step, entry.erased_at))
+        else:
+            purges[step] = purges.get(step, 0) + 1
     return [
         name_of(entry.key)
         for entry in entries
         if len(tenants[entry.connection_id]) > 1
+        or purges.get((entry.connection_id, entry.generation), 0) > 1
         or (
             entry.phase == "purged"
             and entry.erased_at
@@ -429,7 +436,9 @@ def reapply(
     """Erase again every client the ledger lists from since on that the restored database still
     has unerased, in erasure order, in one transaction with its platform audit event: all of it
     or, on any error, none. A client already erased, or one the restored database never had, is
-    counted and left alone, so a second run changes nothing."""
+    counted and left alone, so a second run changes nothing. Then the calendar links the ledger
+    lists, each brought to its step (calendar_lifecycle.reapply_erasure), and every link made
+    stale (calendar_lifecycle.restale)."""
     # Before the transaction: no outbound call under a booking lock.
     entries, skipped = read(since, skip)
     check_window(engine, since, entries)
@@ -437,7 +446,9 @@ def reapply(
     clients = [entry for entry in entries if isinstance(entry, Entry)]
     counts = {"entries": len(clients), "reapplied": 0, "already_erased": 0, "absent": 0}
     calendar = {"entries": len(calendar_entries), "disabled": 0, "purged": 0, "already": 0}
-    calendar |= {"absent": 0, "restaled": 0}
+    calendar |= {"absent": 0, "unrevocable": 0, "restaled": 0}
+    purged = {(e.connection_id, e.generation) for e in calendar_entries if e.phase == "purged"}
+    unrevocable: list[str] = []
     cancelled = 0
     paid_ended: list[str] = []  # settle pays these no more than Stripe shows (payments._refund)
     # shortcut: one transaction holds one booking lock per business it touches; past roughly
@@ -501,6 +512,10 @@ def reapply(
                 link.phase,
                 link.erased_at,
             )
+            if done == "unrevocable" and (link.connection_id, link.generation) in purged:
+                done = "already"  # Google confirmed it: its purged entry comes next
+            if done == "unrevocable":
+                unrevocable.append(str(link.connection_id))
             calendar[done] += 1
         for tenant_id in session.scalars(text("SELECT id FROM tenants")).all():
             join_tenant(session, tenant_id)
@@ -519,6 +534,11 @@ def reapply(
                 "calendar": calendar,
                 **counts,
             },
+        )
+    for connection in unrevocable:
+        # A grant this app can no longer revoke: the account holder removes the app's access (§7).
+        logger.error(
+            "calendar grant not revocable after a restore", extra={"connection": connection}
         )
     # The paid bookings it ended, by id: the operator checks each in Stripe (runbook step 3).
     logger.info(

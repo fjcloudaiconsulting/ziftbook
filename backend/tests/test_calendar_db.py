@@ -278,6 +278,37 @@ def test_connection_constraints(calendar_people: People, changes: str) -> None:
         conn.execute(text(f"UPDATE google_calendar_connections SET {changes}"))
 
 
+# 0116. FENCE. Wrong impls: a generation that can go back, or a link made live again at the one it
+# was disconnected at. Either reuses a generation the erasure ledger already names (design §7).
+@pytest.mark.parametrize(
+    ("changes", "refused"),
+    [
+        ("generation = 1", True),
+        ("state = 'fresh', disconnected_at = NULL, next_revoke_at = NULL", True),
+        ("state = 'fresh', disconnected_at = NULL, next_revoke_at = NULL, generation = 3", False),
+    ],
+)
+def test_a_generation_only_goes_forward(
+    calendar_people: People, changes: str, refused: bool
+) -> None:
+    p = calendar_people
+    with tenant_context(p.a) as conn:
+        insert_connection(conn, p.a, member_id(p.a, p.only_a), p.only_a)
+        conn.execute(
+            text("""
+            UPDATE google_calendar_connections SET state = 'revocation_pending', generation = 2,
+                disconnected_at = now(), next_revoke_at = now()
+            """)
+        )
+    update = text(f"UPDATE google_calendar_connections SET {changes}")
+    if refused:
+        with pytest.raises(IntegrityError), tenant_context(p.a) as conn:
+            conn.execute(update)
+    else:
+        with tenant_context(p.a) as conn:
+            conn.execute(update)
+
+
 @pytest.mark.parametrize(
     "changes",
     [

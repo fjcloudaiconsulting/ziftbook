@@ -49,7 +49,8 @@ from tests.test_erased_client_reads import client_of
 
 BUCKET = "ziftbook-erasures"
 # A reapply's calendar counts with no calendar link anywhere.
-NO_CALENDAR = {"entries": 0, "disabled": 0, "purged": 0, "already": 0, "absent": 0, "restaled": 0}
+NO_CALENDAR = {"entries": 0, "disabled": 0, "purged": 0, "already": 0, "absent": 0}
+NO_CALENDAR |= {"unrevocable": 0, "restaled": 0}
 
 
 @contextmanager
