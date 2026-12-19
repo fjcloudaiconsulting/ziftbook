@@ -46,6 +46,10 @@ ALLOWED = [
     "email_tokens.token_hash",
     # Calendar envelope ciphertext, nonces, wrapped keys and credential hashes, never media.
     "google_calendar_connections.ciphertext",
+    "google_calendar_connections.identity_ciphertext",  # 0115: the account identity's envelope
+    "google_calendar_connections.identity_payload_nonce",
+    "google_calendar_connections.identity_wrap_nonce",
+    "google_calendar_connections.identity_wrapped_dek",
     "google_calendar_connections.payload_nonce",
     "google_calendar_connections.wrap_nonce",
     "google_calendar_connections.wrapped_dek",
