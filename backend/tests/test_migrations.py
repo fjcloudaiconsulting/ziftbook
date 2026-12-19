@@ -3709,14 +3709,8 @@ def test_calendar_identity_downgrade_refuses_to_drop_an_identity(
         with pytest.raises(DBAPIError, match="calendar identities must be empty"):
             command.downgrade(cfg, module.down_revision)
         with tenant_context(people.a) as conn:
-            assert (
-                conn.scalar(
-                    text(
-                        "SELECT id FROM google_calendar_connections WHERE identity_key_id IS NOT NULL"
-                    )
-                )
-                == connection
-            )
+            kept = "SELECT id FROM google_calendar_connections WHERE identity_key_id IS NOT NULL"
+            assert conn.scalar(text(kept)) == connection
     finally:
         with tenant_context(people.a) as conn:
             conn.execute(text("DELETE FROM google_calendar_connections"))
