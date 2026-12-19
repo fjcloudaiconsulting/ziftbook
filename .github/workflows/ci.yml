@@ -126,7 +126,8 @@ jobs:
     name: ${{ matrix.group == 0 && 'Backend Serial Safety' || format('Backend Tests ({0}/8)', matrix.group) }}
     needs: changes
     if: needs.changes.outputs.backend != 'false'
-    runs-on: ubuntu-latest
+    # Homelab runners (6 VMs, one job each). A fork's pull request stays on GitHub's: its code must not run in the lab.
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || fromJSON('["self-hosted", "homelab"]') }}
     strategy:
       # One failing shard still lets the others finish, so a run shows every failure at once.
       fail-fast: false
