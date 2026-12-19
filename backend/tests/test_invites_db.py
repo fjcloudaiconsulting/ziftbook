@@ -497,6 +497,10 @@ def test_concurrent_accepts_of_the_same_link_serialize(
         ).one()
         thread = threading.Thread(target=accept)
         thread.start()
+        # The helper is what proves the second accept queued behind the first (ZIF-309). Dropping
+        # FOR UPDATE from accept_invite goes red only with it: the second then waits on the new user
+        # row and ends account_exists. As a bare return, the second can arrive after the commit,
+        # find no invite and pass.
         wait_until_blocked(migrate_engine, 1)
     thread.join(timeout=10)
 

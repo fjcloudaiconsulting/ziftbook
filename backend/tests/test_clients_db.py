@@ -105,6 +105,9 @@ def test_find_or_create_survives_two_bookings_of_the_same_address_at_once(
     assert inserted.wait(timeout=10)
     thread_b_handle = threading.Thread(target=thread_b)
     thread_b_handle.start()
+    # The helper is what proves B queued behind A's uncommitted row; the outcome alone cannot
+    # (ZIF-309). SELECT-then-INSERT goes red here, but only with the helper: as a bare return, B can
+    # arrive after A commits, find the row and pass.
     wait_until_blocked(app_engine, 1)
     release.set()
     thread_a_handle.join(timeout=10)

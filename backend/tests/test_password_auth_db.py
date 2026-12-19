@@ -313,7 +313,10 @@ def test_two_links_for_one_email_completed_together_create_one_account(
                 },
             ).one()
         )
-        # The second completion must be waiting on the first's uncommitted user row.
+        # The second completion must be waiting on the first's uncommitted user row. The helper is
+        # what proves it (ZIF-309): replacing the ON CONFLICT insert in create_business_owner with
+        # check-then-insert goes red only with it. As a bare return, the second can arrive after
+        # the commit and see the user.
         thread = threading.Thread(target=complete_second)
         thread.start()
         wait_until_blocked(migrate_engine, 1)
@@ -392,7 +395,9 @@ def test_two_reset_links_used_at_the_same_moment_do_not_deadlock(
             results.append(error)
 
     # Hold the password row so both completions take their own link, then queue on the row: once
-    # it's released, each also tries to delete the other's still-locked link.
+    # it's released, each also tries to delete the other's still-locked link. The outcome decides
+    # this one (ZIF-309): dropping SKIP LOCKED from reset_password deadlocks and goes red with the
+    # helper and with the helper as a bare return.
     with migrate_engine.begin() as gate:
         gate.execute(
             text("SELECT FROM password_credentials WHERE user_id = :u FOR UPDATE"),

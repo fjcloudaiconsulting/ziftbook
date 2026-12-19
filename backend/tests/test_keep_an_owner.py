@@ -77,6 +77,9 @@ def test_two_concurrent_demotions_leave_exactly_one_owner(
         )
         thread = threading.Thread(target=demote_second)
         thread.start()
+        # The helper is the assertion that the second demotion waits on the tenants row (ZIF-309).
+        # Dropping that lock from keep_an_owner goes red only with it ("never waited"): as a bare
+        # return, the second can run after the commit and fail the last_owner check anyway.
         wait_until_blocked(app_engine, 1)
         # first commits here, on exiting the with-block, releasing the tenants row lock.
     thread.join(timeout=10)
