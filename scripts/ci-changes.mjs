@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 // Read by no build, test or check. Not CONTRIBUTING.md: check-env-doc reads its env table.
 const DOCS = /^(?!CONTRIBUTING\.md$)[^/]+\.md$|^docs\/|^graphify-out\/|^LICENSE$/;
 
-// Source files and trees read directly by tests in the other app.
+// Source files read directly by tests in the other app.
 const CROSS_READS = new Set([
   "backend/openapi.json",
   "backend/app/main.py",
@@ -13,7 +13,6 @@ const CROSS_READS = new Set([
   "backend/app/countries.py",
   "frontend/lib/placeholders.ts",
 ]);
-const CROSS_READ_TREES = [/^backend\/migrations\/versions(?:\/|$)/];
 
 export function affected(paths) {
   const jobs = { backend: false, frontend: false, landing: false, repo: false };
@@ -21,7 +20,7 @@ export function affected(paths) {
     if (DOCS.test(path)) continue;
     // The repo checks scan the whole tree (env names and docs, catalogs, Docker Hub references).
     jobs.repo = true;
-    if (CROSS_READS.has(path) || CROSS_READ_TREES.some((tree) => tree.test(path))) jobs.backend = jobs.frontend = true;
+    if (CROSS_READS.has(path)) jobs.backend = jobs.frontend = true;
     else if (path.startsWith("backend/")) jobs.backend = true;
     else if (path.startsWith("frontend/")) jobs.frontend = true;
     else if (path.startsWith("landing/")) jobs.landing = true;

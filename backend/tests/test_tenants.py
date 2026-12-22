@@ -1,6 +1,7 @@
 import re
 import threading
 import uuid
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -286,6 +287,29 @@ def test_every_reserved_word_fails_slug_ok(app_engine: Engine, word: str) -> Non
         assert conn.scalar(text("SELECT slug_ok(:s)"), {"s": word}) is False
 
 
+VERSIONS_DIR = Path(__file__).resolve().parents[1] / "migrations" / "versions"
+
+
+def newest_reserved_words() -> list[str]:
+    # Mirrors scripts/check-reserved-routes.mjs: the highest-numbered migration whose source starts a
+    # line with RESERVED = """...""" is the list slug_ok must enforce at head. A migration that adds
+    # a word to RESERVED without replacing slug_ok would leave that slug open.
+    for path in sorted(VERSIONS_DIR.glob("[0-9][0-9][0-9][0-9]_*.py"), reverse=True):
+        source = path.read_text()
+        match = re.search(r'^RESERVED = """(.*?)"""', source, re.DOTALL | re.MULTILINE)
+        if match:
+            return re.findall(r"'([^']+)'", match.group(1))
+    raise AssertionError(f"no migration in {VERSIONS_DIR} defines RESERVED")
+
+
+# 7c. fence — the words are read from the newest migration, so the routes/reserved check is not the
+# only thing linking RESERVED to slug_ok: a migration that lists a word without replacing slug_ok fails.
+@pytest.mark.parametrize("word", newest_reserved_words())
+def test_every_word_in_the_newest_reserved_list_fails_slug_ok(app_engine: Engine, word: str) -> None:
+    with app_engine.connect() as conn:
+        assert conn.scalar(text("SELECT slug_ok(:s)"), {"s": word}) is False, word
+
+
 # ZIF-70 PR0 fence: /{locale}/setup is the first-run setup page (0035). Kills a migration that
 # leaves 'setup' out or never replaces slug_ok.
 def test_setup_is_not_a_valid_slug(migrate_engine: Engine) -> None:
@@ -308,7 +332,7 @@ def test_the_app_role_cannot_change_a_slug(people: People, app_engine: Engine) -
 # 9b. fence — review nit: free_slug holds the (56, 0) advisory lock; ziftbook_app may only reach
 # it through the SECURITY DEFINER trigger, never by calling it directly. slug_ok stays callable
 # (ck_tenants_slug's CHECK runs as the inserting role, and the app already calls it directly, e.g.
-# test 8 above).
+# test_every_reserved_word_fails_slug_ok above).
 def test_the_app_role_cannot_call_free_slug_directly(app_engine: Engine) -> None:
     with pytest.raises(ProgrammingError) as error, app_engine.connect() as conn:
         conn.execute(text("SELECT free_slug('x')"))

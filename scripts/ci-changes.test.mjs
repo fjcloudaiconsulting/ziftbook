@@ -20,9 +20,13 @@ test("each app directory runs its own job plus the repo checks", () => {
 });
 
 test("backend files the frontend tests read run the backend and the frontend", () => {
-  for (const path of ["backend/openapi.json", "backend/app/main.py", "backend/app/entitlements.py", "backend/app/countries.py", "backend/migrations/versions", "backend/migrations/versions/0116_calendar_generation_forward.py"]) {
+  for (const path of ["backend/openapi.json", "backend/app/main.py", "backend/app/entitlements.py", "backend/app/countries.py"]) {
     assert.deepEqual(affected([path]), { ...none, backend: true, frontend: true, repo: true }, path);
   }
+});
+
+test("frontend files the backend tests read run the backend and the frontend", () => {
+  assert.deepEqual(affected(["frontend/lib/placeholders.ts"]), { ...none, backend: true, frontend: true, repo: true });
 });
 
 test("route changes under app/[locale] run the frontend job only", () => {
@@ -55,7 +59,6 @@ test("cross-read scanning finds URL, joined and directory paths", () => {
   assert.deepEqual(crossReads('root / "frontend" / "app" / "[locale]"', "frontend"), ["frontend/app/[locale]"]);
   assert.deepEqual(crossReads('join(root, "backend", variable)', "backend"), ["backend"]);
   assert.deepEqual(crossReads('root / "frontend" / variable', "frontend"), ["frontend"]);
-  assert.deepEqual(crossReads('new URL("../../backend/migrations/versions", import.meta.url)', "backend"), ["backend/migrations/versions"]);
   assert.deepEqual(crossReads('parametrize("trusted", ["*", "frontend", "10.0.0.1"])', "frontend"), []);
   assert.throws(() => assertMapped("backend", "frontend", "new.test.mjs"), /resolve the computed/);
   assert.throws(() => assertMapped("backend/app/new.py", "frontend", "new.test.mjs"), /add its CI mapping/);
