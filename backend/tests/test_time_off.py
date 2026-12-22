@@ -698,11 +698,11 @@ def test_a_write_waits_on_a_membership_removal_in_flight(
     assert (results[0].status_code, results[0].json()) == (404, {"code": "not_found"})
 
 
-# fence (lock order): a write takes the booking lock (51) before the member row, as a removal does.
+# fence (lock order): PATCH takes the booking lock (51) before the member row, as a removal does.
 # The other way round deadlocks (40P01, a 500), but only with the helper, which proves the removal
-# queued while the write held its locks: as a bare return, it can run after the write and pass.
-# The removal queues on lock 51, so dropping only that lock from the write, or only member_user's
-# row lock, stays green here; dropping both goes red on the helper ("never waited") (ZIF-311).
+# queued while the PATCH held its locks: as a bare return, it can run after the PATCH and pass.
+# Either lock alone makes the removal queue, so dropping just one stays green here; dropping both
+# goes red on the helper ("never waited"). POST's order is not covered here (ZIF-311).
 def test_a_write_and_a_removal_of_the_same_member_never_deadlock(
     people: People, app: FastAPI, app_engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
