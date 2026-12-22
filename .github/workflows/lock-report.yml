@@ -1,0 +1,72 @@
+name: Lockfile report
+
+# Names the packages a pull request adds to a lockfile, with their provenance, in one comment and the job summary
+# (ZIF-231). Report only: a new package does not fail it and no required check depends on it. Red means it did not run.
+on:
+  pull_request:
+    paths:
+      - backend/uv.lock
+      - frontend/pnpm-lock.yaml
+      - landing/package-lock.json
+      - scripts/new-lock-packages.mjs
+      - .github/workflows/lock-report.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lock-report-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  new-packages:
+    name: New Lockfile Packages
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write # the comment
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The merge commit and its parents: the first one is the base branch.
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+      - name: Look for new packages
+        id: report
+        run: |
+          set -euo pipefail
+          # Never on stdout: the report holds pull request input, which could carry workflow commands.
+          node scripts/new-lock-packages.mjs HEAD^1 > "$RUNNER_TEMP/report.md"
+          if [ -s "$RUNNER_TEMP/report.md" ]; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No package is new to a lockfile." > "$RUNNER_TEMP/report.md"
+          fi
+          cat "$RUNNER_TEMP/report.md" >> "$GITHUB_STEP_SUMMARY"
+      # A fork's token cannot comment; its report is in the job summary.
+      - name: Comment on the pull request
+        if: github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          FOUND: ${{ steps.report.outputs.found }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          # GitHub's limit for a comment is 65536 characters.
+          if [ "$(wc -c < "$RUNNER_TEMP/report.md")" -gt 65000 ]; then
+            echo "The list of packages new to a lockfile is too long for a comment. It is in the [job summary]($RUN_URL)." > "$RUNNER_TEMP/report.md"
+          fi
+          if [ "$FOUND" = true ]; then
+            gh pr comment "$PR" --edit-last --create-if-none --body-file "$RUNNER_TEMP/report.md"
+          else
+            # Only an earlier report needs correcting.
+            gh pr comment "$PR" --edit-last --body-file "$RUNNER_TEMP/report.md" || echo "No earlier report to update."
+          fi
