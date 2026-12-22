@@ -245,13 +245,13 @@ export function SignedOutBanner() {
 }
 
 /** The trial, downgrade-grace or grant notice above every page (ZIF-79); one at a time, grace first. */
-function PlanBanner({ entitlements, owner, timeZone, locale }: { entitlements: EntitlementsOut; owner: boolean; timeZone: string; locale: string }) {
+export function PlanBanner({ entitlements, owner, timeZone, locale }: { entitlements: EntitlementsOut; owner: boolean; timeZone: string; locale: string }) {
   const t = useTranslations("Console.planBanner");
   const { kind, days } = bannerFor(entitlements, new Date());
   if (!kind) return null;
   const button = `${uiStyles.button} ${uiStyles.primary} ${uiStyles.small}`;
   return (
-    <div className={styles.content}>
+    <div className={styles.bannerSlot}>
       <Banner tone="note">
         {kind === "grace" ? t(owner ? "grace" : "graceWorker", { days }) : null}
         {kind === "trial" ? t("trial", { days }) : null}
@@ -261,7 +261,7 @@ function PlanBanner({ entitlements, owner, timeZone, locale }: { entitlements: E
         {owner && kind !== "granted" && (
           <>
             {" "}
-            <Link href="/settings?tab=plan" className={kind === "grace" ? button : undefined}>
+            <Link href="/settings?tab=plan" className={kind === "grace" ? button : uiStyles.inlineLink}>
               {t("choose")}
             </Link>
           </>
@@ -269,7 +269,7 @@ function PlanBanner({ entitlements, owner, timeZone, locale }: { entitlements: E
         {owner && kind === "grace" && (
           <>
             {" "}
-            <Link href="/team">{t("keep")}</Link>
+            <Link className={uiStyles.inlineLink} href="/team">{t("keep")}</Link>
           </>
         )}
       </Banner>
@@ -670,14 +670,14 @@ export function Shell({ children }: { children: ReactNode }) {
         </header>
 
         {signOutFailure && (
-          <div className={styles.content}>
+          <div className={styles.bannerSlot}>
             <Banner tone="error">{form(signOutFailure)}</Banner>
           </div>
         )}
 
         {entitlements && <PlanBanner entitlements={entitlements} owner={session.role === "owner"} timeZone={settings.timezone} locale={locale} />}
 
-        <div className={styles.body}>
+        <div className={styles.shellBody}>
           <nav className={styles.sidebar} aria-label={navT("sections")}>
             {nav.sidebar.map((section) => (
               <NavLink key={section} section={section} current={current} className={styles.navItem} badge={section === "today" ? badge : null} />

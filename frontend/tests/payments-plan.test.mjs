@@ -143,5 +143,5 @@ test("the Dutch connected-account status says payments stay off until the plan i
 
 test("Stripe pricing has the console text-link class inside the fee sentence", () => {
   const rendered = renderPayments("ready", plan(false));
-  assert.match(rendered, /<p class="body"><span>Stripe charges its processing fee to your own Stripe account\. <a class="inlineLink" href="https:\/\/stripe\.com\/nl\/pricing" target="_blank" rel="noopener noreferrer">Stripe&#x27;s pricing/);
+  assert.match(rendered, /<p class="body">Stripe charges its processing fee to your own Stripe account\. <a class="inlineLink" href="https:\/\/stripe\.com\/nl\/pricing" target="_blank" rel="noopener noreferrer">Stripe&#x27;s pricing/);
 });
