@@ -71,15 +71,7 @@ describe("newestReservedWords (ZIF-70)", () => {
   });
 });
 
-describe("fence: a real route directory added without reserving it is caught (F8)", () => {
-  // Wrong implementation killed: comparing against a stale/incomplete reserved list (e.g. one
-  // that forgot a route), which would let a future business slug shadow a real page.
-  test("every current top-level route under app/[locale] is in the newest reserved list", () => {
-    const routes = topLevelRoutes("frontend/app/[locale]");
-    const reserved = newestReservedWords("backend/migrations/versions");
-    assert.deepEqual(unreservedRoutes(routes, reserved), []);
-  });
-
+describe("unreservedRoutes", () => {
   test("a route missing from an incomplete reserved list is reported", () => {
     assert.deepEqual(unreservedRoutes(["booking", "new-route"], ["booking"]), ["new-route"]);
   });

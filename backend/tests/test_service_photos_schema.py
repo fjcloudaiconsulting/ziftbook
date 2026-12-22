@@ -233,6 +233,8 @@ def test_0040_backfill_and_round_trip(
 
 def placeholder_words(source: str) -> dict[str, list[str]]:
     # Keep quoted strings intact: comment markers inside a search word are still part of it.
+    # Only "..." literals, // and /* */ comments are modelled: template and regex literals are not.
+    # The word list uses neither, and the strict equality below fails loudly if that changes.
     source = re.sub(
         r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|//[^\n]*|/\*.*?\*/',
         lambda match: " " if match[0].startswith("/") else match[0],

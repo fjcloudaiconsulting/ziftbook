@@ -20,14 +20,14 @@ test("each app directory runs its own job plus the repo checks", () => {
 });
 
 test("backend files the frontend tests read run the backend and the frontend", () => {
-  for (const path of ["backend/openapi.json", "backend/app/main.py", "backend/app/entitlements.py", "backend/app/countries.py"]) {
+  for (const path of ["backend/openapi.json", "backend/app/main.py", "backend/app/entitlements.py", "backend/app/countries.py", "backend/migrations/versions", "backend/migrations/versions/0116_calendar_generation_forward.py"]) {
     assert.deepEqual(affected([path]), { ...none, backend: true, frontend: true, repo: true }, path);
   }
 });
 
-test("frontend files and route directories read by backend tests run both apps", () => {
-  for (const path of ["frontend/lib/placeholders.ts", "frontend/app/[locale]", "frontend/app/[locale]/new-route/page.tsx", "frontend/app/[locale]/(console)/settings/page.tsx"]) {
-    assert.deepEqual(affected([path]), { ...none, backend: true, frontend: true, repo: true }, path);
+test("route changes under app/[locale] run the frontend job only", () => {
+  for (const path of ["frontend/app/[locale]", "frontend/app/[locale]/new-route/page.tsx", "frontend/app/[locale]/(console)/settings/page.tsx"]) {
+    assert.deepEqual(affected([path]), { ...none, frontend: true, repo: true }, path);
   }
   assert.deepEqual(affected(["frontend/app/[locale]-other/page.tsx"]), { ...none, frontend: true, repo: true });
 });
@@ -55,6 +55,7 @@ test("cross-read scanning finds URL, joined and directory paths", () => {
   assert.deepEqual(crossReads('root / "frontend" / "app" / "[locale]"', "frontend"), ["frontend/app/[locale]"]);
   assert.deepEqual(crossReads('join(root, "backend", variable)', "backend"), ["backend"]);
   assert.deepEqual(crossReads('root / "frontend" / variable', "frontend"), ["frontend"]);
+  assert.deepEqual(crossReads('new URL("../../backend/migrations/versions", import.meta.url)', "backend"), ["backend/migrations/versions"]);
   assert.deepEqual(crossReads('parametrize("trusted", ["*", "frontend", "10.0.0.1"])', "frontend"), []);
   assert.throws(() => assertMapped("backend", "frontend", "new.test.mjs"), /resolve the computed/);
   assert.throws(() => assertMapped("backend/app/new.py", "frontend", "new.test.mjs"), /add its CI mapping/);
@@ -65,7 +66,7 @@ test("every cross-tree path in app tests triggers the suite that reads it", () =
   for (const [suite, other, suffix] of [["backend", "frontend", ".py"], ["frontend", "backend", ".mjs"]]) {
     const directory = new URL(`${suite}/tests/`, root);
     const found = new Set();
-    for (const file of readdirSync(directory).filter((name) => name.endsWith(suffix))) {
+    for (const file of readdirSync(directory, { recursive: true }).filter((name) => name.endsWith(suffix))) {
       for (const path of crossReads(readFileSync(new URL(file, directory), "utf8"), other)) {
         found.add(path);
         assertMapped(path, suite, `${suite}/tests/${file}`);

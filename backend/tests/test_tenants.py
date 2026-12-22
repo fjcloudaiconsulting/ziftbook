@@ -1,7 +1,6 @@
 import re
 import threading
 import uuid
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -296,26 +295,6 @@ def test_setup_is_not_a_valid_slug(migrate_engine: Engine) -> None:
         derived = slug_of(conn, "Setup")
     assert explicit == "23514"
     assert re.fullmatch(r"setup-\d+", derived), derived
-
-
-LOCALE_DIR = Path(__file__).parents[2] / "frontend" / "app" / "[locale]"
-
-
-def routes() -> list[str]:
-    return sorted(
-        d.name
-        for parent in (LOCALE_DIR, LOCALE_DIR / "(console)")
-        for d in parent.iterdir()
-        if d.is_dir() and not d.name.startswith(("_", "(", "["))
-    )
-
-
-# 8. fence
-def test_every_top_level_web_route_is_reserved(app_engine: Engine) -> None:
-    assert "booking" in routes() and "calendar" in routes()
-    with app_engine.connect() as conn:
-        taken = [r for r in routes() if conn.scalar(text("SELECT slug_ok(:s)"), {"s": r})]
-    assert taken == []
 
 
 # 9. fence
