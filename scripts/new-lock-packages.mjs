@@ -12,6 +12,7 @@ export const LOCKFILES = {
 };
 const NPM = "https://registry.npmjs.org/";
 const PYPI = "https://pypi.org/simple";
+const npmFile = (name, version) => `${NPM}${name}/-/${name.split("/").at(-1)}-${version}.tgz`;
 
 const PARSERS = {
   uv: (text) =>
@@ -38,14 +39,16 @@ const PARSERS = {
       if (key) {
         const at = key.indexOf("@", 1);
         const [name, version] = [key.slice(0, at), key.slice(at + 1)];
-        // pnpm leaves the URL out for a registry package; anything else has it as the version or as a tarball.
-        found.push({ name, version, url: /^\d/.test(version) ? `${NPM}${name}/-/` : version });
+        // pnpm leaves the URL out for a registry package; anything else has it as the version or in the resolution.
+        found.push({ name, version, url: /^\d/.test(version) ? npmFile(name, version) : version });
       }
       const resolution = /^ {4}resolution: \{(.*)\}$/.exec(line)?.[1];
       if (resolution) {
         const pkg = found.at(-1);
-        pkg.integrity = /integrity: ([^,\s]+)/.exec(resolution)?.[1];
-        pkg.url = /tarball: ([^,\s]+)/.exec(resolution)?.[1] ?? pkg.url;
+        const [registry, integrity, tarball] = /^integrity: ([^,\s]+)(?:, tarball: ([^,\s]+))?$/.exec(resolution) ?? [];
+        pkg.integrity = integrity;
+        // With any other field (git, a directory) pnpm does not install the registry's file: show it all.
+        pkg.url = registry ? (tarball ?? pkg.url) : resolution;
       }
     }
     return found;
@@ -79,7 +82,11 @@ export function newPackages(kind, base, head) {
 const code = (text) => `\`${String(text).replace(/[`|]/g, "").replace(/\s+/g, " ")}\``;
 
 async function npmProvenance({ name, version, url, integrity }, get) {
-  if (!url?.startsWith(`${NPM}${name}/-/`)) return `**Not from npm.** The lockfile installs it from ${code(url ?? "no URL")}.`;
+  // The exact file, not a prefix: "..", or another version's file, would pass a prefix.
+  if (url !== npmFile(name, version)) return `**Not npm's file.** For this name and version the lockfile installs ${code(url ?? "no URL")}.`;
+  // The hash too: with a warm cache npm installs the file that has the locked hash, without asking the URL.
+  const published = await get(`${NPM}${encodeURIComponent(name)}/${encodeURIComponent(version)}`);
+  if (!integrity || published?.dist.integrity !== integrity) return "**Mismatch.** npm does not have this version with the locked hash.";
   const found = await get(`${NPM}-/npm/v1/attestations/${encodeURIComponent(name)}@${encodeURIComponent(version)}`);
   const attestation = found?.attestations.find(({ predicateType }) => predicateType.startsWith("https://slsa.dev/provenance/"));
   if (!attestation) return "**None.** npm has no provenance for this version.";
@@ -126,7 +133,7 @@ This pull request adds ${names.size === 1 ? "1 package" : `${names.size} package
 | --- | --- | --- |
 ${rows.map(({ path, name, version, result }) => `| ${code(path)} | ${code(`${name} ${version}`)} | ${result} |`).join("\n")}
 
-Checked: npm's provenance attestation, and that it is for the locked file; for PyPI, each locked file's hash, and the publisher in its attestation. Not checked: the attestations' signatures, and what the code does.
+Checked: each locked file's hash against npm or PyPI; npm's provenance attestation, and that it is for the locked file; the publisher in PyPI's attestations. Not checked: the attestations' signatures, and what the code does.
 `;
 }
 

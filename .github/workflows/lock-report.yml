@@ -57,8 +57,13 @@ jobs:
           GH_REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number }}
           FOUND: ${{ steps.report.outputs.found }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
+          # GitHub's limit for a comment is 65536 characters.
+          if [ "$(wc -c < "$RUNNER_TEMP/report.md")" -gt 65000 ]; then
+            echo "The list of packages new to a lockfile is too long for a comment. It is in the [job summary]($RUN_URL)." > "$RUNNER_TEMP/report.md"
+          fi
           if [ "$FOUND" = true ]; then
             gh pr comment "$PR" --edit-last --create-if-none --body-file "$RUNNER_TEMP/report.md"
           else

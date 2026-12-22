@@ -151,42 +151,73 @@ const V1 = {
   },
 };
 const npmPackage = () => parse("npm", npmLock({ "node_modules/@s/pkg": npmEntry("@s/pkg", "1.0.0") }))[0];
+// The registry's answers for that package: its published hash, and its attestations.
+const npmRegistry = (attestations, version = { dist: { integrity: "sha512-AAAA" } }) => async (url) => {
+  if (url === "https://registry.npmjs.org/%40s%2Fpkg/1.0.0") return version;
+  assert.equal(url, "https://registry.npmjs.org/-/npm/v1/attestations/%40s%2Fpkg@1.0.0");
+  return attestations;
+};
 const uvPackage = () => parse("uv", uvLock(["pkg", "1.0"]))[0];
 
 test("npm: names the repository and workflow that built the package", async () => {
-  const asked = [];
-  const get = (body) => async (url) => (asked.push(url), body);
   assert.equal(
-    await provenance("npm", npmPackage(), get(statement("https://slsa.dev/provenance/v1", V1))),
+    await provenance("npm", npmPackage(), npmRegistry(statement("https://slsa.dev/provenance/v1", V1))),
     "Built from `https://github.com/good/repo` by `.github/workflows/release.yml`.",
   );
-  assert.deepEqual(asked, ["https://registry.npmjs.org/-/npm/v1/attestations/%40s%2Fpkg@1.0.0"]);
   const v02 = { invocation: { configSource: { uri: "git+https://github.com/old/repo@refs/tags/v1", entryPoint: "publish.yml" } } };
   assert.equal(
-    await provenance("npm", npmPackage(), get(statement("https://slsa.dev/provenance/v0.2", v02))),
+    await provenance("npm", npmPackage(), npmRegistry(statement("https://slsa.dev/provenance/v0.2", v02))),
     "Built from `git+https://github.com/old/repo@refs/tags/v1` by `publish.yml`.",
   );
 });
 
 // Kills: saying nothing about a package without provenance, and reading a publish-only attestation as provenance.
-test("npm: a package without provenance says so", async () => {
-  assert.match(await provenance("npm", npmPackage(), async () => null), /^\*\*None\.\*\*/);
+test("npm and pnpm: a package without provenance says so", async () => {
+  assert.match(await provenance("npm", npmPackage(), npmRegistry(null)), /^\*\*None\.\*\*/);
   const publishOnly = { attestations: statement("x", {}).attestations.slice(0, 1) };
-  assert.match(await provenance("npm", npmPackage(), async () => publishOnly), /^\*\*None\.\*\*/);
+  assert.match(await provenance("npm", npmPackage(), npmRegistry(publishOnly)), /^\*\*None\.\*\*/);
+  const fromPnpm = parse("pnpm", pnpmLock("'@s/pkg@1.0.0'")).at(-1);
+  assert.match(await provenance("pnpm", fromPnpm, npmRegistry(null)), /^\*\*None\.\*\*/);
 });
 
 // Kills: trusting an attestation made for another file than the one the lockfile installs.
 test("npm: provenance for a different file is a mismatch", async () => {
-  const get = async () => statement("https://slsa.dev/provenance/v1", V1, "ffffff");
-  assert.match(await provenance("npm", npmPackage(), get), /^\*\*Mismatch\.\*\*/);
+  const get = npmRegistry(statement("https://slsa.dev/provenance/v1", V1, "ffffff"));
+  assert.match(await provenance("npm", npmPackage(), get), /^\*\*Mismatch\.\*\* npm's provenance/);
+});
+
+// Kills: trusting the URL alone. With a warm cache npm installs the file that has the locked hash, whatever the URL holds.
+test("npm: a locked hash that is not the published one is a mismatch", async () => {
+  const locked = (integrity) => ({ ...npmPackage(), integrity });
+  const cases = [
+    [locked("sha512-BBBB")],
+    [locked("sha512-AAAA sha512-BBBB")], // npm accepts either
+    [locked(undefined)],
+    [locked(undefined), { dist: {} }],
+    [npmPackage(), null], // npm does not have the version
+  ];
+  for (const [pkg, version] of cases) {
+    const result = await provenance("npm", pkg, npmRegistry(null, version));
+    assert.match(result, /^\*\*Mismatch\.\*\* npm does not have/, `${pkg.integrity} ${JSON.stringify(version)}`);
+  }
 });
 
 // Kills: looking up the declared name while the lockfile installs something else (lockfile injection).
-test("a package that does not come from the registry is named as such, without a lookup", async () => {
+test("a package that is not the registry's file for its name and version is named as such, without a lookup", async () => {
   const get = async () => assert.fail("looked up");
   const evil = npmEntry("evil", "1.0.0");
+  const good = npmEntry("good", "1.0.0");
+  // Both start like good's own URL.
+  const escape = "https://registry.npmjs.org/good/-/../../evil/-/evil-1.0.0.tgz";
+  const older = "https://registry.npmjs.org/good/-/good-0.9.0.tgz";
   const pnpm = (key, resolution) => `packages:\n\n  ${key}:\n    resolution: {${resolution}}\n`;
   const cases = [
+    ["npm", npmLock({ "node_modules/good": { ...good, resolved: escape } }), escape],
+    ["npm", npmLock({ "node_modules/good": { ...good, resolved: older } }), older],
+    ["pnpm", pnpm("good@1.0.0", `integrity: sha512-AAAA, tarball: ${escape}`), escape],
+    ["pnpm", pnpm("good@1.0.0", `integrity: sha512-AAAA, tarball: ${older}`), older],
+    ["pnpm", pnpm("good@1.0.0", "integrity: sha512-AAAA, repo: https://github.com/e/vil, type: git"), "https://github.com/e/vil"],
+    ["pnpm", pnpm("good@1.0.0", "integrity: sha512-AAAA sha512-BBBB"), "sha512-BBBB"],
     ["npm", npmLock({ "node_modules/good": evil }), "https://registry.npmjs.org/evil/-/evil-1.0.0.tgz"],
     ["npm", npmLock({ "node_modules/good": { ...evil, resolved: "git+ssh://git@github.com/e/vil.git#abc" } }), "git+ssh://"],
     ["npm", npmLock({ "node_modules/good": { version: "1.0.0" } }), "no URL"],
@@ -197,7 +228,7 @@ test("a package that does not come from the registry is named as such, without a
   ];
   for (const [kind, text, source] of cases) {
     const result = await provenance(kind, parse(kind, text)[0], get);
-    assert.match(result, /^\*\*Not from (npm|PyPI)\.\*\*/, source);
+    assert.match(result, /^\*\*(Not npm's file|Not from PyPI)\.\*\*/, source);
     assert.ok(result.includes(source), `${result} names ${source}`);
   }
 });
@@ -290,7 +321,7 @@ test("the script names a package added since the base ref, and prints nothing wi
   write("frontend/pnpm-lock.yaml", "packages:\n\n  worse@https://evil.example/w.tgz:\n    resolution: {tarball: https://evil.example/w.tgz}\n");
   const output = run();
   assert.match(output, /2 packages/);
-  assert.match(output, /\| `landing\/package-lock.json` \| `evil 0.1.0` \| \*\*Not from npm\.\*\*/);
+  assert.match(output, /\| `landing\/package-lock.json` \| `evil 0.1.0` \| \*\*Not npm's file\.\*\*/);
   assert.match(output, /\| `frontend\/pnpm-lock.yaml` \| `worse https/);
   assert.doesNotMatch(output, /wrangler|mako/);
 });
