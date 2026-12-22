@@ -476,10 +476,10 @@ def test_a_member_outside_the_business_is_not_found(
     assert events(migrate_engine, tenant_id=people.a, action="working_hours_changed") == []
 
 
-# A second save waits for the first's row lock, so the last one wins whole. The helper is what proves
-# it queued (ZIF-311). Dropping the lock from member_user goes red on it ("never waited"); taking the
-# lock after replace_week's DELETE stores both weeks merged. With the helper as a bare return both
-# stay green: the second save can run after the first commits.
+# A second save waits for the first's row lock, so the last one wins whole. The helper is what
+# proves it queued (ZIF-311). Dropping the lock from member_user goes red on it ("never waited");
+# taking the lock after replace_week's DELETE stores both weeks merged. With the helper as a bare
+# return both stay green: the second save can run after the first commits.
 def test_two_concurrent_saves_of_one_member_serialize_through_the_row_lock(
     people: People,
     app: FastAPI,
