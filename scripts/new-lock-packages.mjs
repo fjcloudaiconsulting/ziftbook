@@ -130,7 +130,7 @@ Checked: npm's provenance attestation, and that it is for the locked file; for P
 `;
 }
 
-async function getJson(url) {
+export async function getJson(url) {
   // PyPI's index answers HTML unless asked; the other endpoints ignore the first type.
   const accept = "application/vnd.pypi.simple.v1+json, application/json;q=0.9, */*;q=0.1";
   const response = await fetch(url, { headers: { accept }, signal: AbortSignal.timeout(30_000) });

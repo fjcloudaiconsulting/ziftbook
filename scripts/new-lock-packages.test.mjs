@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { LOCKFILES, newPackages, parse, provenance, report } from "./new-lock-packages.mjs";
+import { getJson, LOCKFILES, newPackages, parse, provenance, report } from "./new-lock-packages.mjs";
 
 const root = new URL("../", import.meta.url);
 const script = fileURLToPath(new URL("./new-lock-packages.mjs", import.meta.url));
@@ -235,6 +236,19 @@ test("PyPI: a locked file that is missing there, or has another hash, is a misma
 });
 
 // Kills: a registry outage that reads as "no provenance".
+test("only a 404 means there is nothing; any other error status fails the lookup", async (t) => {
+  const server = createServer((request, response) => {
+    response.statusCode = Number(request.url.slice(1));
+    response.end('{"ok":true}');
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const url = (status) => `http://127.0.0.1:${server.address().port}/${status}`;
+  assert.deepEqual(await getJson(url(200)), { ok: true });
+  assert.equal(await getJson(url(404)), null);
+  await assert.rejects(getJson(url(503)), /HTTP 503/);
+});
+
 test("a failed lookup is reported as not checked", async () => {
   const get = async () => {
     throw new Error("HTTP 503");
