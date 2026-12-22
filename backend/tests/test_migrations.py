@@ -3784,3 +3784,21 @@ def test_0114_round_trips_the_history_sections(
     with migrate_engine.connect() as conn:
         assert conn.scalar(SECTIONS_EXIST) is True
         assert conn.exec_driver_sql(zone.FUNCTION_STATE).scalar_one() == own_bookings
+
+
+# ZIF-249 fence (0117). Kills: a downgrade that leaves the function behind; an upgrade whose
+# function runs as the caller, searches a caller's schema first, is PUBLIC's or not the app's.
+def test_0117_round_trips_is_admin_account(
+    migrate_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    m = migration("0117_is_admin_account.py")
+    cfg = lock_timeout_config(monkeypatch)
+    try:
+        command.downgrade(cfg, m.down_revision)
+        with migrate_engine.connect() as conn:
+            assert conn.execute(DEFINER_STATE, {"signature": m.SIGNATURE}).first() is None
+    finally:
+        command.upgrade(cfg, "head")
+    with migrate_engine.connect() as conn:
+        row = conn.execute(DEFINER_STATE, {"signature": m.SIGNATURE}).one()
+    assert tuple(row)[3:] == DEFINER_ACCESS

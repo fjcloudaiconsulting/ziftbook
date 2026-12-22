@@ -551,6 +551,10 @@ def count_failure(
     return limits.charge(limits.email_key(f"{action}_failed", email), SIGN_IN_WINDOW) == threshold
 
 
+# Whether the account is a platform admin's: true only with its stored password hash (0117).
+IS_ADMIN_ACCOUNT = text("SELECT is_admin_account(:user_id, :hash)")
+
+
 def check_credentials(credentials: Credentials, request: Request) -> Row[Any]:
     """Sign-in's checks, shared by the business and the account sign-in (ZIF-146) so both spend one
     budget of guesses: the limits, the challenge, and the password. Returns account_by_email's row.
@@ -571,11 +575,24 @@ def check_credentials(credentials: Credentials, request: Request) -> Row[Any]:
         ).first()
     # No database connection is held while hashing.
     if not passwords.verify(account.password_hash if account else None, credentials.password):
-        count_failure(credentials.email)
+        reached = count_failure(credentials.email)
+        target = f"user:{account.user_id}" if account else None
         # One insert either way; the account, if any, only as its id. Never the email typed.
         with SessionLocal.begin() as session:
-            target = f"user:{account.user_id}" if account else None
             record(session, request, "sign_in_failed", actor_user_id=None, target=target)
+            # Asked for every email that reaches the threshold, an unknown one too, and one line
+            # logged whatever the answer: the work tells no one who is an admin (ZIF-249).
+            is_admin = reached and session.scalar(
+                IS_ADMIN_ACCOUNT,
+                {
+                    "user_id": account.user_id if account else None,
+                    "hash": account.password_hash if account else None,
+                },
+            )
+        if is_admin:
+            logger.warning("admin sign-in failures", extra={"target": target})
+        elif reached:
+            logger.info("sign-in failures", extra={"target": target})
         raise ApiError(401, "invalid_credentials")
     assert account is not None
     end_previous_account_session(request)
