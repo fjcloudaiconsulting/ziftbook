@@ -291,9 +291,9 @@ VERSIONS_DIR = Path(__file__).resolve().parents[1] / "migrations" / "versions"
 
 
 def newest_reserved_words() -> list[str]:
-    # Mirrors scripts/check-reserved-routes.mjs: the highest-numbered migration whose source starts a
-    # line with RESERVED = """...""" is the list slug_ok must enforce at head. A migration that adds
-    # a word to RESERVED without replacing slug_ok would leave that slug open.
+    # Mirrors scripts/check-reserved-routes.mjs: the highest-numbered migration whose source has a
+    # line-start RESERVED = """...""" is the list slug_ok must enforce at head. A migration that
+    # adds a word to RESERVED without replacing slug_ok would leave that slug open.
     for path in sorted(VERSIONS_DIR.glob("[0-9][0-9][0-9][0-9]_*.py"), reverse=True):
         source = path.read_text()
         match = re.search(r'^RESERVED = """(.*?)"""', source, re.DOTALL | re.MULTILINE)
@@ -302,10 +302,10 @@ def newest_reserved_words() -> list[str]:
     raise AssertionError(f"no migration in {VERSIONS_DIR} defines RESERVED")
 
 
-# 7c. fence — the words are read from the newest migration, so the routes/reserved check is not the
-# only thing linking RESERVED to slug_ok: a migration that lists a word without replacing slug_ok fails.
+# 7c. fence — the words come from the newest migration, not a hand copy: a migration that lists a
+# word in RESERVED without replacing slug_ok fails here (and nowhere else).
 @pytest.mark.parametrize("word", newest_reserved_words())
-def test_every_word_in_the_newest_reserved_list_fails_slug_ok(app_engine: Engine, word: str) -> None:
+def test_every_word_in_newest_reserved_fails_slug_ok(app_engine: Engine, word: str) -> None:
     with app_engine.connect() as conn:
         assert conn.scalar(text("SELECT slug_ok(:s)"), {"s": word}) is False, word
 
