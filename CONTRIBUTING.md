@@ -17,6 +17,10 @@
 - CI on a pull request runs only the jobs its changed paths can affect (`scripts/ci-changes.mjs`); a docs-only PR runs
   just the title check and the two aggregate checks, `Backend Checks` and `Frontend Checks`, which pass when every job
   they gate passed or was skipped. A push to `main` runs every job.
+- A pull request that adds a package to a lockfile gets one comment naming each new package and its provenance
+  (`scripts/new-lock-packages.mjs`, ZIF-231). It is a report, not a gate. Renovate cannot give such an update its own
+  pull request, because it groups updates before the lockfile is written. A new app's lockfile goes in the script's
+  list and in the path filter of `.github/workflows/lock-report.yml`.
 
 ## Backend tests
 
