@@ -267,11 +267,9 @@ def accept(body: AcceptInvite, request: Request, response: Response) -> auth.Ses
         # A weak password is a 422 and the link stays usable.
         password_hash = passwords.hash_password(passwords.check_new_password(body.password))
     else:
-        # Sign-in's limits, keyed on this route's own address: an invite link is no way around
-        # the account's challenge, and shares its failure count.
-        auth.limit_attempt(
-            found.email, limits.ip_key("invite_accept", ip), body.turnstile_token, ip
-        )
+        # Sign-in's limits, spending its attempts: an invite link gets an address no more of them
+        # (ZIF-248), is no way around the account's challenge, and shares its failure count.
+        auth.limit_attempt(found.email, body.turnstile_token, ip)
         # Sign-in's rules: length only, and no database connection held while verifying.
         if len(body.password) > passwords.MAX_PASSWORD or not passwords.verify(
             found.password_hash, body.password

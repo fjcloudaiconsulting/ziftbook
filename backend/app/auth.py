@@ -28,13 +28,14 @@ ABSOLUTE = timedelta(days=30)
 TOUCH_EVERY = timedelta(minutes=5)
 SIGN_IN_WINDOW = timedelta(minutes=15)
 # ZB-01: the hard cap on an account is per address (IPv6 /64), so nobody elsewhere can use it up;
-# the account's failures from anywhere ask for a challenge instead of locking it. Admin sign-in
-# spends the same attempts (attempt_key): one address gets this many at an email across both.
+# the account's failures from anywhere ask for a challenge instead of locking it. Admin sign-in and
+# invite acceptance spend the same attempts (attempt_key): one address gets this many at an email
+# across every route that checks a password.
 PER_ADDRESS_LIMIT = 10
-# ZB-18: one more than one address gets across both sign-in routes, so one address alone never
-# challenges an account through them. Admin sign-in's too: an admin's password works on both
-# routes, both challenges count both routes' failures, and a threshold of its own for admins would
-# tell who is one.
+# ZB-18: one more than one address gets across those routes, so one address alone never challenges
+# an account through them. Admin sign-in's too: an admin's password works on both sign-in routes,
+# both challenges count both routes' failures, and a threshold of its own for admins would tell who
+# is one.
 FAILURES_BEFORE_CHALLENGE = PER_ADDRESS_LIMIT + 1
 # Every action that counts wrong passwords (count_failure). Each challenge adds them all up, for
 # every email alike: guesses spread over the routes get no further than one route allows.
@@ -501,26 +502,24 @@ class Credentials(BaseModel):
     turnstile_token: Annotated[str, StringConstraints(max_length=turnstile.MAX_TOKEN)] | None = None
 
 
-def limit_attempt(
-    email: str, address_key: str, turnstile_token: str | None, ip: str | None
-) -> None:
+def limit_attempt(email: str, turnstile_token: str | None, ip: str | None) -> None:
     """Sign-in's checks on a password attempt for email, after the caller's own address limit.
 
-    At most PER_ADDRESS_LIMIT attempts (attempt_key) from address_key, the caller's default ip_key:
-    IPv6 per /64, not the address limit's /48, which is shared too widely to key one person's
-    sign-in on. Once the account has FAILURES_BEFORE_CHALLENGE recent wrong passwords from
-    anywhere, admin sign-in included (count_failure), a Turnstile challenge, never a lock. The
-    failures are only read here: an attempt refused before its password is checked adds none.
+    At most PER_ADDRESS_LIMIT attempts (attempt_key) from ip, whichever route they came by. Once
+    the account has FAILURES_BEFORE_CHALLENGE recent wrong passwords from anywhere, admin sign-in
+    included (count_failure), a Turnstile challenge, never a lock. The failures are only read here:
+    an attempt refused before its password is checked adds none.
     """
-    if limits.hit({attempt_key(email, address_key): PER_ADDRESS_LIMIT}, SIGN_IN_WINDOW):
+    if limits.hit({attempt_key(email, ip): PER_ADDRESS_LIMIT}, SIGN_IN_WINDOW):
         raise ApiError(429, "rate_limited")
     require_challenge("sign_in", email, turnstile_token, ip, FAILURES_BEFORE_CHALLENGE)
 
 
-def attempt_key(email: str, address_key: str) -> str:
-    """The key of the PER_ADDRESS_LIMIT password attempts at email from address_key (an ip_key).
-    Admin sign-in charges business sign-in's, address_key ip_key("sign_in", ip), with its own."""
-    return limits.email_key("sign_in", f"{email}|{address_key}")
+def attempt_key(email: str, ip: str | None) -> str:
+    """The key of the PER_ADDRESS_LIMIT password attempts at email from ip, the same on every route:
+    business and admin sign-in, and accepting an invite (ZIF-248). IPv6 per /64, not the address
+    limits' /48, which is shared too widely to key one person's sign-in on."""
+    return limits.email_key("sign_in", f"{email}|{limits.ip_key('sign_in', ip)}")
 
 
 def require_challenge(
@@ -564,7 +563,7 @@ def check_credentials(credentials: Credentials, request: Request) -> Row[Any]:
         {limits.ip_key("sign_in", ip, v6_prefix=limits.AUTH_V6_PREFIX): 50}, SIGN_IN_WINDOW
     ):
         raise ApiError(429, "rate_limited")
-    limit_attempt(credentials.email, limits.ip_key("sign_in", ip), credentials.turnstile_token, ip)
+    limit_attempt(credentials.email, credentials.turnstile_token, ip)
     with SessionLocal.begin() as session:
         account = session.execute(
             text("SELECT * FROM account_by_email(:email)"), {"email": credentials.email}
