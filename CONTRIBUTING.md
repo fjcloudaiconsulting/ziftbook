@@ -22,6 +22,33 @@
   pull request, because it groups updates before the lockfile is written. A new app's lockfile goes in the script's
   list and in the path filter of `.github/workflows/lock-report.yml`.
 
+## Pull request labels for agents
+
+Agents on several machines work in this repo through the same GitHub account, so the label on a PR says whose turn it is.
+A comment without a label change starts nothing. An open PR that is not a draft carries exactly one of these:
+
+| PR | Meaning | Who acts next |
+|---|---|---|
+| Draft, no state label | Being built or fixed | Its builder. Everyone else leaves it alone |
+| `needs-review` | Ready, waiting for a review | Any agent that did not build it |
+| `in-review` | A reviewer has claimed it | That reviewer |
+| `changes-requested` | The review found something to fix | The builder |
+| `needs-owner` | Waiting for a decision, the question is in the last comment | The owner |
+| `review-passed` | Reviewed and clean | The owner merges |
+
+- **Claim before you work.** Reviewer: swap `needs-review` for `in-review`. Builder: set the PR to draft, then
+  remove `changes-requested`.
+- **Hand over with the label, as the last step.** Reviewer: post every comment, then swap `in-review` for
+  `changes-requested`, `review-passed` or `needs-owner`. Builder: add `needs-review` and mark the PR ready.
+- New commits after `review-passed` need a new review: back to draft, then `needs-review`.
+- Agents never merge, enable auto-merge or approve. Reviews are comments.
+- Renovate and release-please PRs are outside this scheme.
+- `agents-laptop` marks a PR that belongs to the unattended Hermes agents. Review it like any other, but never build on it.
+  Add it to your own PR only when the owner tells you to hand the PR to them.
+
+Read the full rule, with the commands, before your first PR or review here:
+[AGENT_PR_LABELS.md](https://github.com/fjcloudaiconsulting/.github/blob/main/AGENT_PR_LABELS.md).
+
 ## Backend tests
 
 Run the full suite with `cd backend && uv run pytest -n 4`. Each worker creates its own database;
@@ -777,7 +804,7 @@ Rate limits and audit events key on the visitor's address. Each deployment has e
 - The web app (`frontend/proxy.ts`, and the booking page's server loader) drops every forwarding header the
   browser sent. If `ZIF_CLIENT_IP_HEADER` is set, it forwards that header's value, when it is a valid IP
   address, as `X-Forwarded-For`. Set it only where every request reaches the web app through a proxy that
-  overwrites that header; otherwise anyone can pick their address.
+  overwrites that header; otherwise leave it unset.
 - The API believes `X-Forwarded-For` only from the addresses in `ZIF_TRUSTED_PROXIES`. Empty trusts nobody.
   The images run uvicorn with `--no-proxy-headers` and `--no-server-header` (the latter keeps the server's name
   and version out of every answer), and so should you when running it outside Docker.
@@ -792,23 +819,15 @@ Where each deployment gets it:
   `ZIF_TRUSTED_PROXIES` to the pod network's CIDR, and NetworkPolicies admit only the web app's pods to
   it. Each visitor gets their own per-IP limits.
 - **`docker-compose-prod.yaml`** publishes the web app's port 3000 directly (bound to 127.0.0.1, with no Turnstile
-  opt-out), so it leaves `ZIF_CLIENT_IP_HEADER` unset (any client could forge the header) and the API trusts only
+  opt-out), so it leaves `ZIF_CLIENT_IP_HEADER` unset (no proxy in front overwrites the header) and the API trusts only
   the web app's fixed `172.28.0.10`. Every
   visitor then shares that one address and its per-IP limits: after ZIF-54's 10 booking-link exchanges in 15
   minutes, every further one is refused, for every client of every business, and at most two limiter calls run at
   once per API process for all of them together (ZIF-264). Use it to try a release, never
   for public traffic as it stands.
-- **Pod-network risk:** the trusted CIDR is the whole pod network, so anything that reaches the
-  backend from inside it is trusted, including traffic SNATed to a node's cluster-internal address
-  (on the pod network): a NodePort or LoadBalancer Service, a hostNetwork pod, or any other node-local caller, and
-  any of those could set its own `X-Forwarded-For`. The cluster's network plugin doesn't SNAT pod-to-ClusterIP traffic, but
-  that is not the safeguard: the backend Service must never be exposed via NodePort, LoadBalancer or
-  Ingress, and NetworkPolicies must admit only the web app's pods.
-- **Edge function residual (INFRA-145):** the landing site's edge function runs inside the same zone as
-  the app, so its code can send its own `CF-Connecting-IP` to the zone's hostnames, production
-  included: it could dodge per-IP limits, lock a chosen address out, and write forged addresses into audit
-  events. Only whoever merges to this repo's `main`, or holds the landing site's deploy token, can change
-  that code.
+- **Keep the backend internal:** in the cluster the API trusts a client IP only from the pod network's CIDR. Never
+  expose the backend Service via NodePort, LoadBalancer or Ingress, and keep the NetworkPolicies admitting only the
+  web app's pods.
 
 ## Business settings
 
