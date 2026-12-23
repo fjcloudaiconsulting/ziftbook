@@ -37,11 +37,6 @@ ADMIN_ABSOLUTE = timedelta(hours=8)
 
 RESOLVE = text("SELECT * FROM resolve_admin_session(:id_hash)")
 CODE_WINDOW = timedelta(minutes=15)  # the per-address limits on codes and tickets
-# ZB-18: an admin's failures from anywhere, business sign-in's included (auth.PASSWORD_ACTIONS), ask
-# for a Turnstile challenge, never a lock. Business sign-in's threshold: above what one address gets
-# across both routes, and the cap on guesses at an admin's password across them. The warning counts
-# this route's own.
-ADMIN_FAILURES_BEFORE_CHALLENGE = auth.FAILURES_BEFORE_CHALLENGE
 TOTP_CODE = re.compile("[0-9]{6}")  # ASCII only: \d and str.isdigit accept Arabic-Indic digits
 
 logger = logging.getLogger(__name__)
@@ -177,13 +172,9 @@ def sign_in(credentials: auth.Credentials, request: Request, response: Response)
         auth.SIGN_IN_WINDOW,
     ):
         raise ApiError(429, "rate_limited")
-    auth.require_challenge(
-        "admin_sign_in",
-        credentials.email,
-        credentials.turnstile_token,
-        ip,
-        ADMIN_FAILURES_BEFORE_CHALLENGE,
-    )
+    # ZB-18: an admin's failures from anywhere, the other routes' included, ask for a Turnstile
+    # challenge, never a lock.
+    auth.require_challenge("admin_sign_in", credentials.email, credentials.turnstile_token, ip)
     with SessionLocal.begin() as session:
         account = session.execute(
             text("SELECT * FROM account_by_email(:email)"), {"email": credentials.email}
@@ -224,8 +215,9 @@ def sign_in(credentials: auth.Credentials, request: Request, response: Response)
                 session.execute(RESOLVE, {"id_hash": id_hash}).one(), from_attributes=True
             )
     if not started:
-        # Unknown emails count too, under the same key: the answers can't tell who is an admin.
-        if auth.count_failure(credentials.email, "admin_sign_in", ADMIN_FAILURES_BEFORE_CHALLENGE):
+        # Unknown emails count too, under the same key: the answers can't tell who is an admin. Nor
+        # does the work: the failure that starts the challenge here warns whoever's email it is.
+        if auth.count_failure(credentials.email):
             logger.warning(
                 "admin sign-in failures",
                 extra={"target": f"user:{account.user_id}" if account else None},
