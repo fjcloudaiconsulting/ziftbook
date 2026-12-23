@@ -39,10 +39,10 @@ from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from PIL import Image
-from sqlalchemy import Connection, Engine, create_engine, text
+from sqlalchemy import Connection, Engine, create_engine, event, text
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.orm import Session
-from sqlalchemy.pool import NullPool
+from sqlalchemy.pool import NullPool, QueuePool
 
 from app import (
     admin,
@@ -56,7 +56,7 @@ from app import (
     stripe_gateway,
     tracing,
 )
-from app.db import SessionLocal, tenant_context
+from app.db import SessionLocal, reset_session, tenant_context
 from app.jobs import run_once
 from app.worker import KINDS
 from tests.stripe_fake import WEBHOOK_SECRET, FakeGateway
@@ -562,7 +562,13 @@ def migrate_engine(migrated: None) -> Iterator[Engine]:
 
 @pytest.fixture
 def app_engine(migrated: None) -> Iterator[Engine]:
-    engine = create_engine(os.environ["ZIF_DATABASE_URL"], poolclass=NullPool)
+    """Pooled, not NullPool (ZIF-296): one connection per request at -n 18 exhausts the Docker
+    Desktop port forwarder's ephemeral ports to the test Postgres ("cannot assign requested
+    address"), and the dropped connections answer 500s. The API's own pool reset (ZB-31) runs on
+    check-in, so a reused connection carries nothing from the last request. Disposed after the
+    test: no idle connection outlives it (DROP DATABASE, TEMPLATE copies)."""
+    engine = create_engine(os.environ["ZIF_DATABASE_URL"], pool_size=8, max_overflow=8)
+    event.listen(engine, "reset", reset_session)
     yield engine
     engine.dispose()
 
@@ -741,6 +747,46 @@ def new_client(app: FastAPI, address: str | None = None) -> TestClient:
         client=(address or fresh_address(), 1),
         raise_server_exceptions=False,
     )
+
+
+def close_idle_app_connections() -> None:
+    """Close the idle connections of the pooled test engine SessionLocal is bound to (ZIF-296),
+    for tests that ask an operation to run alone: the erasure ledger's reapply refuses while any
+    app session is connected (app/ledger.py OTHERS), and a CREATE DATABASE ... TEMPLATE copy wants
+    no session on its source. The pooled test app_engine keeps those connections open between
+    requests, as a running API process would.
+
+    Disposes nothing while a connection is checked out: dispose() replaces the pool, and a
+    connection returned to the discarded one is never closed (a session leaked for the rest of the
+    worker). A test that holds one checked out wants reapply to see it anyway. Waits until the
+    server has ended the sessions just closed: PostgreSQL drops a closed session from
+    pg_stat_activity a moment later, and under load a reapply in that gap still counts it."""
+    bind = SessionLocal.kw.get("bind")
+    if not isinstance(bind, Engine) or not isinstance(bind.pool, QueuePool):
+        return
+    if bind.pool.checkedout():
+        return
+    database = bind.url.database
+    bind.dispose()
+    admin = create_engine(ADMIN_DATABASE_URL, isolation_level="AUTOCOMMIT", poolclass=NullPool)
+    try:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            with admin.connect() as conn:
+                idle: int = conn.scalar(
+                    text("""
+                    SELECT count(*) FROM pg_stat_activity a
+                    JOIN pg_roles r ON r.rolname = a.usename
+                    WHERE a.datname = :db AND a.state = 'idle' AND NOT r.rolsuper
+                      AND pg_has_role(a.usename, 'ziftbook_app', 'MEMBER')
+                    """),
+                    {"db": database},
+                )
+            if idle == 0:
+                return
+            time.sleep(0.02)
+    finally:
+        admin.dispose()
 
 
 def wait_until_blocked(engine: Engine, backends: int) -> None:
