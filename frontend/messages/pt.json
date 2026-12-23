@@ -132,6 +132,7 @@
     "createAccount": "Criar uma conta",
     "newHereBoth": "Novo no ziftbook? <account>Crie uma conta</account> ou <business>cadastre seu negócio</business>.",
     "noTenant": "Esta conta não faz parte de um negócio. Para ver suas reservas, <account>entre na sua conta ziftbook</account>. Se você trabalha em um negócio, peça ao responsável para adicionar você de novo.",
+    "useAdmin": "Esta é uma conta de administrador sem negócio. Para continuar, <admin>entre como administrador</admin>.",
     "accountLede": "Para sua própria conta ziftbook: suas reservas em qualquer negócio e seus dados preenchidos quando você reserva.",
     "businessInstead": "Vai entrar para gerenciar um negócio? <business>Use o acesso do negócio</business>."
   },
