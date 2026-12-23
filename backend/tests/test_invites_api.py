@@ -1030,6 +1030,80 @@ def test_accept_failures_from_one_address_do_not_lock_out_the_account(
     assert accepted.status_code == 201
 
 
+# ZIF-248 FENCE. Wrong impl: accept's attempts under a key of their own, so an address that used up
+# its attempts at an email on the sign-in routes gets as many again through an invite link.
+def test_attempts_spent_on_the_sign_in_routes_count_against_accepting(
+    people: People, app: FastAPI, migrate_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    email = email_of(people.only_b)
+    add_password(migrate_engine, people.only_b, PASSWORD)
+    created = signed_in(app, people.a, people.both).post("/api/invites", json={"email": email})
+    token = mint(monkeypatch, people.a, uuid.UUID(created.json()["id"]))
+    client = new_client(app)
+    spent = [
+        client.post(route, json={"email": email, "password": "wrong-pass-xx"}).status_code
+        for route in ("/api/admin/session", "/api/session")
+        for _ in range(auth.PER_ADDRESS_LIMIT // 2)
+    ]
+    assert spent == [401] * auth.PER_ADDRESS_LIMIT
+    accept = {"token": token, "password": PASSWORD}
+
+    refused = client.post("/api/invites/accept", json=accept)
+    elsewhere = new_client(app).post("/api/invites/accept", json=accept)
+
+    assert (refused.status_code, refused.json()) == (429, {"code": "rate_limited"})
+    assert elsewhere.status_code == 201  # the link still works, and nothing asks for a challenge
+
+
+# ZIF-248 FENCE, the other way round. Wrong impl: as above, or accept checking sign-in's attempts
+# without spending any.
+def test_attempts_spent_on_accepting_count_against_the_sign_in_routes(
+    people: People, app: FastAPI, migrate_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    email = email_of(people.only_b)
+    add_password(migrate_engine, people.only_b, PASSWORD)
+    created = signed_in(app, people.a, people.both).post("/api/invites", json={"email": email})
+    token = mint(monkeypatch, people.a, uuid.UUID(created.json()["id"]))
+    client = new_client(app)
+    spent = [
+        client.post(
+            "/api/invites/accept", json={"token": token, "password": "wrong-pass-xx"}
+        ).status_code
+        for _ in range(auth.PER_ADDRESS_LIMIT)
+    ]
+    assert spent == [401] * auth.PER_ADDRESS_LIMIT
+
+    for route in ("/api/session", "/api/admin/session"):
+        refused = client.post(route, json={"email": email, "password": PASSWORD})
+        assert (refused.status_code, refused.json()) == (429, {"code": "rate_limited"}), route
+    elsewhere = new_client(app).post("/api/session", json={"email": email, "password": PASSWORD})
+    assert elsewhere.status_code == 200
+
+
+# ZIF-248 GUARD: a new account proves no password, so accepting for one needs no attempt left.
+# Wrong impl: the attempt limit before the existing-account check.
+def test_creating_an_account_from_an_invite_needs_no_sign_in_attempts(
+    people: People,
+    app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+    new_accounts: list[NewAccount],  # noqa: F811
+) -> None:
+    email = fresh_email()
+    created = signed_in(app, people.a, people.both).post("/api/invites", json={"email": email})
+    token = mint(monkeypatch, people.a, uuid.UUID(created.json()["id"]))
+    client = new_client(app)
+    for _ in range(auth.PER_ADDRESS_LIMIT):
+        wrong = client.post("/api/session", json={"email": email, "password": "wrong-pass-xx"})
+        assert wrong.status_code == 401
+
+    accepted = client.post(
+        "/api/invites/accept", json={"token": token, "password": PASSWORD, "name": "New Person"}
+    )
+
+    assert accepted.status_code == 201
+    new_accounts.append(NewAccount(people.a, uuid.UUID(accepted.json()["user_id"])))
+
+
 # C9: accepting and signing in share one transaction.
 def test_a_failed_sign_in_leaves_the_invite_unused_and_no_account(
     people: People, app: FastAPI, migrate_engine: Engine, monkeypatch: pytest.MonkeyPatch

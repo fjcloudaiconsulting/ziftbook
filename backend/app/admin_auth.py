@@ -39,7 +39,7 @@ RESOLVE = text("SELECT * FROM resolve_admin_session(:id_hash)")
 CODE_WINDOW = timedelta(minutes=15)  # the per-address limits on codes and tickets
 # ZB-18: an admin's failures from anywhere, business sign-in's included (auth.PASSWORD_ACTIONS), ask
 # for a Turnstile challenge, never a lock. Business sign-in's threshold: above what one address gets
-# across both routes, and the cap on guesses at an admin's password across them. The warning counts
+# across every route, and the cap on guesses at an admin's password across them. The warning counts
 # this route's own.
 ADMIN_FAILURES_BEFORE_CHALLENGE = auth.FAILURES_BEFORE_CHALLENGE
 TOTP_CODE = re.compile("[0-9]{6}")  # ASCII only: \d and str.isdigit accept Arabic-Indic digits
@@ -167,11 +167,9 @@ def sign_in(credentials: auth.Credentials, request: Request, response: Response)
             # admin out. The password only buys a half session now (ZIF-71).
             limits.email_key("admin_sign_in", f"{credentials.email}|{pair_address}"): 5,
             # ZB-18: business sign-in's attempts from this address too, for every email, so one
-            # address gets PER_ADDRESS_LIMIT attempts at an email across both routes, fewer than
+            # address gets PER_ADDRESS_LIMIT attempts at an email across every route, fewer than
             # the challenge needs.
-            auth.attempt_key(credentials.email, limits.ip_key("sign_in", ip)): (
-                auth.PER_ADDRESS_LIMIT
-            ),
+            auth.attempt_key(credentials.email, ip): auth.PER_ADDRESS_LIMIT,
             address_key: 20,
         },
         auth.SIGN_IN_WINDOW,
