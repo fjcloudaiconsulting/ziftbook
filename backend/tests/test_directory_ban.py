@@ -248,7 +248,6 @@ DEFINERS = [
     "public.complete_setup(p_email text, p_password_hash text, p_name text, p_locale text)",
     "public.complete_sign_up(p_token_hash bytea, p_password_hash text, p_business_name text, p_country text, p_currency text, p_name text)",  # noqa: E501
     "public.confirm_contact_email(p_token_hash bytea)",
-    "public.confirm_totp_enrolment(p_id_hash bytea, p_proof bytea, p_step bigint, p_code_proofs bytea[])",  # noqa: E501
     "public.email_token_live(p_token_hash bytea, p_purpose text)",
     "public.end_account_session(p_id_hash bytea)",
     "public.end_account_sessions(p_id_hash bytea)",
@@ -266,7 +265,6 @@ DEFINERS = [
     # or the rest, newest first. Keyed by the same fresh account session hash; answers only for
     # its holder.
     "public.own_bookings_in(p_id_hash bytea, p_upcoming boolean, p_after_starts_at timestamp with time zone, p_after_key bytea, p_limit integer)",  # noqa: E501
-    "public.pass_second_factor(p_id_hash bytea, p_proof bytea, p_step bigint)",
     "public.password_unchanged(p_user_id uuid, p_hash text)",
     "public.reactivate_business(p_id_hash bytea)",  # ZIF-73 (0100): acts on the caller's business
     "public.resend_contact_email(p_requester uuid)",

@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from psycopg.errors import CheckViolation, InsufficientPrivilege
+from psycopg.errors import CheckViolation, InsufficientPrivilege, UndefinedFunction
 from sqlalchemy import Engine, text
 from sqlalchemy.exc import IntegrityError, ProgrammingError
 
@@ -34,13 +34,9 @@ from tests.conftest import (
 # A fixed argon2 string: start_admin_session only compares it with the stored one.
 HASH = "$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHQ$aGFzaGhhc2hoYXNoaGFzaA"
 NOW_STEP = "floor(extract(epoch FROM now()) / 30)::bigint"
-# 0069's one-transaction pass, which the release before ZIF-261 calls.
-PASS = text("SELECT outcome, failures FROM pass_second_factor(:id, :p, :step)")
 CHARGE = text("SELECT outcome, failures, charge FROM charge_second_factor(:id)")
 CHECK = text("SELECT outcome, failures FROM check_second_factor(:id, :charge, :p, :step)")
 BEGIN = text("SELECT begin_totp_enrolment(:id, :ticket, :ct, :p)")
-# 0069's one-transaction confirm, which the release before ZIF-261 calls.
-CONFIRM = text(f"SELECT outcome, failures FROM confirm_totp_enrolment(:id, :p, {NOW_STEP}, :codes)")
 CHARGE_ENROLMENT = text("SELECT outcome, failures, charge FROM charge_totp_enrolment(:id)")
 CHECK_ENROLMENT = text(
     f"SELECT outcome, failures FROM check_totp_enrolment(:id, :charge, :p, {NOW_STEP}, :codes)"
@@ -1107,9 +1103,8 @@ def plant_charge(migrate_engine: Engine, user_id: uuid.UUID) -> uuid.UUID:
 # new ticket, beginning an enrolment and confirming one. A charge made before must never be checked
 # after: against the new secret, or as a failure the reset already forgot (an uncounted attempt).
 # Kills a reset that keeps the charges. Injected by deleting `charges = '{}'` from ISSUE_TICKET,
-# then from begin_totp_enrolment, then from check_totp_enrolment, then from 0069's
-# confirm_totp_enrolment (the release before ZIF-261 still confirms with it).
-@pytest.mark.parametrize("reset", ["cli", "begin", "confirm", "confirm_0069"])
+# then from begin_totp_enrolment, then from check_totp_enrolment.
+@pytest.mark.parametrize("reset", ["cli", "begin", "confirm"])
 def test_a_reset_voids_the_charges(app_engine: Engine, migrate_engine: Engine, reset: str) -> None:
     if reset == "cli":
         e = enrolled(app_engine, migrate_engine)
@@ -1135,11 +1130,7 @@ def test_a_reset_voids_the_charges(app_engine: Engine, migrate_engine: Engine, r
         assert begin(app_engine, session, ticket_proof(ticket), user_id, s) == "begun"
         plant_charge(migrate_engine, user_id)
         codes = code_proofs([totp.new_code() for _ in range(10)])
-        if reset == "confirm":
-            assert confirm(app_engine, session, totp.proof(s), codes) == ("enrolled", 0)
-        else:
-            row = call(app_engine, CONFIRM, id=session, p=totp.proof(s), codes=codes)
-            assert tuple(row) == ("enrolled", 0)
+        assert confirm(app_engine, session, totp.proof(s), codes) == ("enrolled", 0)
     assert charges_of(migrate_engine, user_id) == []
 
 
@@ -1252,8 +1243,34 @@ def test_the_enrolment_lock_is_decided_at_the_charge(
 CALLS = r"(?:\b(?:FROM|SELECT)\s+(?:public\.)?{name}\s*\(|\b{name}\s*\(\s*:)"
 
 
-# fence (ZIF-261): no app code calls the one-transaction functions 0069 left, which count inside the
-# check, until the contract step drops them (ZIF-274). Kills a route that goes back to them.
+# fence (ZIF-274): the one-transaction functions, which count inside the check, are gone: the app
+# role cannot call either, not even with the right code, so a code is always counted first. Kills a
+# migration that leaves one callable, or only revokes it. Injected by deleting 0118's REVOKE and
+# DROP, then its DROP.
+@pytest.mark.parametrize(
+    "sql",
+    [
+        f"SELECT outcome FROM pass_second_factor(:id, :p, {NOW_STEP})",
+        f"SELECT outcome FROM confirm_totp_enrolment(:id, :p, {NOW_STEP}, :codes)",
+    ],
+    ids=["pass", "confirm"],
+)
+def test_the_app_role_cannot_call_the_one_transaction_functions(
+    app_engine: Engine, migrate_engine: Engine, sql: str
+) -> None:
+    _, session, s = pending(app_engine, migrate_engine)
+    params: dict[str, Any] = {"id": session, "p": totp.proof(s)}
+    if ":codes" in sql:
+        params["codes"] = TEN
+
+    with pytest.raises(ProgrammingError) as error:
+        call(app_engine, text(sql), **params)
+
+    assert isinstance(error.value.orig, UndefinedFunction)
+
+
+# fence (ZIF-261): no app code calls the one-transaction functions 0118 dropped (ZIF-274): such a
+# route would answer 500. Kills a route that goes back to them.
 # Injected by restoring `FROM pass_second_factor(:id, :p, :step)` in the route, then
 # `FROM confirm_totp_enrolment(:id, :p, :step, :codes)`.
 @pytest.mark.parametrize("name", ["pass_second_factor", "confirm_totp_enrolment"])
