@@ -294,8 +294,13 @@ def test_a_cancelled_booking_frees_its_slot(people: People) -> None:
     )  # must succeed
 
 
-# 6: FENCE - F1 concurrent. The row that actually reaches XactLockTableWait + recheck; row 5 does
-# not race anything.
+# 6: FENCE - F1 concurrent; row 5 does not race anything. The insert queues behind an uncommitted
+# cancel, then goes in if the cancel commits (half A) or is refused if it rolls back (half B). The
+# helper is what proves it queued, once per half (ZIF-310): with a trigger that checks for an
+# overlap without waiting in place of the EXCLUDE constraint, either call goes red ("never
+# waited"), but with both as bare returns the test passes: the insert can run after the cancel
+# ends. Two wrong constraints are red even then: none at all (half B books the slot) and one that
+# ignores the status (half A is refused).
 def test_an_insert_racing_a_cancel_waits_and_then_succeeds(
     people: People, app_engine: Engine
 ) -> None:

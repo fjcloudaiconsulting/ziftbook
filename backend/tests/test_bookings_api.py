@@ -1480,7 +1480,11 @@ def test_an_existing_client_row_is_never_claimed_by_a_guest(
     assert (row.name, row.user_id) == ("Old Name", None)
 
 
-# 27: FENCE - archived-service race. Wrong impl: drop FOR SHARE from step 2.
+# 27: FENCE - archived-service race. Wrong impl: drop FOR SHARE from step 2. The helper is what
+# proves the booking queued (ZIF-310). Without FOR SHARE, or with FOR KEY SHARE, it goes red on the
+# helper ("never waited"); with the lock taken after the read, the booking lands on the archived
+# service (201). With the helper as a bare return all three stay green: the booking can run after
+# the archive commits.
 def test_an_archived_service_loses_a_booking_that_read_it_first(
     people: People, app: FastAPI, ready: str, app_engine: Engine
 ) -> None:
@@ -1929,7 +1933,12 @@ def test_the_booking_answer_carries_no_contact_details(
     assert "+31612345678" not in response.text  # nor the one just typed (ZIF-152)
 
 
-# 42b: FENCE - B5.
+# 42b: FENCE - B5. The helper is what proves the booking queued behind the removal (ZIF-310). With
+# lock 51 dropped from the booking, the removal or both, or taken by the booking after CANDIDATES,
+# it still queues, later, and then books the removed member (201, never the 500 in the name). With
+# the helper as a bare return all four stay green: the booking can run after the removal commits.
+# The removal's own order is not covered here; tests/test_members_api.py,
+# test_a_removal_takes_the_booking_lock_before_any_member_row, goes red on it.
 def test_a_booking_racing_a_member_removal_is_a_409_never_a_500(
     people: People,
     app: FastAPI,
@@ -2057,7 +2066,12 @@ def test_the_booking_transaction_takes_the_tenant_lock_first(
     assert bookings.LOCK_KEY != schedule.OPENING_LOCK
 
 
-# 51: FENCE, behavioural. The other fence that proves the lock, measured RED 5/5 (F-c).
+# 51: FENCE, behavioural. The other fence that proves the lock (F-c). The helper is what goes red
+# (ZIF-310): without lock 51, or with it taken after the slot check, the second booking never
+# waits. With the helper as a bare return both stay green: the second booking can run after the
+# first commits. The lock taken after CANDIDATES but before the slot check stays green here; test
+# 50 goes red on it. No deadlock between the two bookings was seen under any of these, so this
+# test does not prove that half of its name.
 def test_a_second_booker_waits_for_the_first_rather_than_deadlocking(
     people: People, app: FastAPI, ready: str, app_engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2488,7 +2502,10 @@ def test_the_shown_currency_is_a_query_parameter_not_a_body_key() -> None:
 # FENCE (concurrency). Wrong impl: comparing with a currency read before the service's FOR SHARE
 # (say tenants.currency): it reads EUR while the change is uncommitted, then books the relabelled
 # service at $35 after the client saw EUR 35. The booking must wait on the service row the change
-# relabels, and compare with what it reads once the change commits.
+# relabels, and compare with what it reads once the change commits. The helper is what proves it
+# queued (ZIF-310). Without FOR SHARE, or with it taken after the read, the booking still queues,
+# later, and is a 500 on the currency's foreign key. With the helper as a bare return all three
+# stay green: the booking can run after the change commits.
 def test_a_booking_that_waits_on_a_currency_change_is_refused_once_it_commits(
     people: People, app: FastAPI, ready: str, app_engine: Engine
 ) -> None:
