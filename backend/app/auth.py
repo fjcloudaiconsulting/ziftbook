@@ -517,8 +517,8 @@ def limit_attempt(email: str, turnstile_token: str | None, ip: str | None) -> No
 
 def attempt_key(email: str, ip: str | None) -> str:
     """The key of the PER_ADDRESS_LIMIT password attempts at email from ip, the same on every route:
-    business and admin sign-in, and accepting an invite (ZIF-248). IPv6 per /64, not the address
-    limits' /48, which is shared too widely to key one person's sign-in on."""
+    business, account and admin sign-in, and accepting an invite (ZIF-248). IPv6 per /64, not the
+    address limits' /48, which is shared too widely to key one person's sign-in on."""
     return limits.email_key("sign_in", f"{email}|{limits.ip_key('sign_in', ip)}")
 
 
