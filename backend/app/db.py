@@ -114,7 +114,8 @@ POOL = {"db.client.connection.pool.name": "default"}
 
 
 def _pool() -> QueuePool | None:
-    """The one engine each process binds to SessionLocal (NullPool in tests, unbound: nothing)."""
+    """The one engine each process binds to SessionLocal (the API's in production, the pooled
+    test app_engine in tests; unbound: nothing)."""
     pool = getattr(SessionLocal.kw.get("bind"), "pool", None)
     return pool if isinstance(pool, QueuePool) else None
 

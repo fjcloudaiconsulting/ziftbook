@@ -562,11 +562,11 @@ def migrate_engine(migrated: None) -> Iterator[Engine]:
 
 @pytest.fixture
 def app_engine(migrated: None) -> Iterator[Engine]:
-    """Pooled, not NullPool (ZIF-296): one connection per request at -n 18 exhausts the Docker
-    Desktop port forwarder's ephemeral ports to the test Postgres ("cannot assign requested
-    address"), and the dropped connections answer 500s. The API's own pool reset (ZB-31) runs on
-    check-in, so a reused connection carries nothing from the last request. Disposed after the
-    test: no idle connection outlives it (DROP DATABASE, TEMPLATE copies)."""
+    """Pooled, not NullPool (ZIF-296): one connection per request exhausts the Docker Desktop port
+    forwarder's ephemeral ports to the test Postgres ("cannot assign requested address") already
+    at `-n auto` on an 8-core laptop, and the dropped connections answer 500s. The API's own pool
+    reset (ZB-31) runs on check-in, so a reused connection carries nothing from the last request.
+    Disposed after the test: no idle connection outlives it (DROP DATABASE, TEMPLATE copies)."""
     engine = create_engine(os.environ["ZIF_DATABASE_URL"], pool_size=8, max_overflow=8)
     event.listen(engine, "reset", reset_session)
     yield engine
