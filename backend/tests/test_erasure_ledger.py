@@ -27,6 +27,7 @@ from tests.conftest import (
     ADMIN_DATABASE_URL,
     S3_ENDPOINT,
     People,
+    close_idle_app_connections,
     fresh_email,
     member_id,
     migrate_tenant_context,
@@ -191,9 +192,11 @@ def test_anything_but_a_client_erasure_writes_nothing(
 
 
 @contextmanager
-def backup() -> Iterator[URL]:
+def backup(app_engine: Engine) -> Iterator[URL]:
     """This worker's database as it is now, copied whole (a template copy) as a backup holds it;
-    yields its URL as the migrate role, and drops it after."""
+    yields its URL as the migrate role, and drops it after. The pooled test app engine is disposed
+    first: a TEMPLATE copy needs no other session on the source database (ZIF-296)."""
+    app_engine.dispose()
     source = make_url(os.environ["ZIF_MIGRATE_DATABASE_URL"])
     name = f"{source.database}_backup_{uuid.uuid4().hex[:8]}"
     admin = create_engine(ADMIN_DATABASE_URL, isolation_level="AUTOCOMMIT", poolclass=NullPool)
@@ -228,8 +231,17 @@ def erase_as_an_owner(
     return erased_at
 
 
+def ledger_main(argv: list[str]) -> int:
+    """app.ledger's CLI with the pooled test app engine's idle connections closed first (ZIF-296):
+    reapply refuses while the API or the worker is connected (ledger.OTHERS), and the suite's
+    pooled ``app_engine`` keeps a connection open between requests, as a running API process does.
+    Only idle connections close: one a test holds checked out (test_reapply_runs_alone) stays."""
+    close_idle_app_connections()
+    return ledger.main(argv)
+
+
 def reapply(since: datetime) -> int:
-    return ledger.main(["reapply", "--since", since.isoformat(), "--reason", "restore drill"])
+    return ledger_main(["reapply", "--since", since.isoformat(), "--reason", "restore drill"])
 
 
 def last_reapply(engine: Engine) -> dict[str, Any]:
@@ -271,6 +283,7 @@ def test_a_restored_backup_is_erased_again_and_refunds_nothing_twice(
     people: People,
     fake_stripe: FakeGateway,
     migrate_engine: Engine,
+    app_engine: Engine,
     ledger_bucket: S3Client,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -281,7 +294,7 @@ def test_a_restored_backup_is_erased_again_and_refunds_nothing_twice(
     _, booking_id, _ = booked(app, people, fake_stripe, service_id, "pay")
     client_id = client_of(people.a, booking_id)
 
-    with backup() as restored:
+    with backup(app_engine) as restored:
         erased_at = erase_as_an_owner(migrate_engine, people.a, client_id, people.both)
         run("payment.settle", "erasure.ledger")
         assert fake_stripe.count("refund") == 1
@@ -466,7 +479,7 @@ def test_entries_it_cannot_apply_are_named_and_can_be_skipped(
     argv += ["--reason", "restore drill"]
     for key in skips:
         argv += ["--skip-key", key]
-    assert ledger.main(argv) == 0
+    assert ledger_main(argv) == 0
     details = last_reapply(migrate_engine)
     assert (details["reapplied"], sorted(details["skipped"])) == (1, sorted(skips))
     with migrate_tenant_context(migrate_engine, people.a) as conn:
@@ -480,7 +493,7 @@ def test_a_skip_key_that_names_nothing_is_refused(
     _, _, erased_at = seed_ledgered(people, migrate_engine, timedelta(days=2), timedelta(minutes=5))
     nothing = ledger.Entry(people.a, uuid.uuid4(), erased_at).key
     argv = ["reapply", "--since", (erased_at - timedelta(hours=1)).isoformat()]
-    assert ledger.main([*argv, "--reason", "restore drill", "--skip-key", nothing]) == 2
+    assert ledger_main([*argv, "--reason", "restore drill", "--skip-key", nothing]) == 2
 
 
 def erase_now(migrate_engine: Engine, tenant_id: uuid.UUID) -> uuid.UUID:
@@ -524,7 +537,7 @@ def test_backfill_queues_the_worker_to_write_exactly_the_missing_entries(
     ours = {str(c) for c in (before_since, ledgered, *missing)}
     for name in LEDGER_VARIABLES:
         monkeypatch.delenv(name, raising=False)
-    assert ledger.main(["backfill", "--since", since.isoformat()]) == 0
+    assert ledger_main(["backfill", "--since", since.isoformat()]) == 0
     with migrate_engine.begin() as conn:
         queued = conn.scalars(
             text("""
@@ -567,8 +580,8 @@ def test_each_backfill_run_queues_its_own_jobs(
         ledger.enqueue(db, people.a, client_id, erased_at)  # the erasure's own job, given up
     for name in LEDGER_VARIABLES:
         monkeypatch.delenv(name, raising=False)
-    assert ledger.main(["backfill", "--since", since.isoformat()]) == 0
-    assert ledger.main(["backfill", "--since", since.isoformat()]) == 0
+    assert ledger_main(["backfill", "--since", since.isoformat()]) == 0
+    assert ledger_main(["backfill", "--since", since.isoformat()]) == 0
     with migrate_engine.begin() as conn:
         keys = conn.scalars(
             text("SELECT dedupe_key FROM jobs WHERE payload ->> 'client_id' = :id"),
@@ -594,7 +607,7 @@ def test_each_backfill_run_queues_its_own_jobs(
 )
 def test_usage_errors_exit_2(argv: list[str]) -> None:
     with pytest.raises(SystemExit) as exit_:
-        ledger.main(argv)
+        ledger_main(argv)
     assert exit_.value.code == 2
 
 
@@ -714,7 +727,7 @@ def test_a_widened_policy_never_lets_an_entry_reach_another_business(
             payments.settle_ended(db, people.a, [booking_b])
             erased = erase_now(migrate_engine, people.b)
             since = db.scalar(text("SELECT now() - interval '1 minute'"))
-        assert ledger.main(["backfill", "--since", since.isoformat()]) == 0
+        assert ledger_main(["backfill", "--since", since.isoformat()]) == 0
         details = last_reapply(migrate_engine)
     assert (details["absent"], details["reapplied"]) == (1, 0)
     assert status_in_b(migrate_engine, people, client_b) == (None, "confirmed")
@@ -799,7 +812,7 @@ def test_reapply_reads_the_whole_ledger_by_default(
     people: People, migrate_engine: Engine, ledger_bucket: S3Client
 ) -> None:
     client_id, _, _ = seed_ledgered(people, migrate_engine, timedelta(days=2), timedelta(days=6))
-    assert ledger.main(["reapply", "--reason", "restore drill"]) == 0
+    assert ledger_main(["reapply", "--reason", "restore drill"]) == 0
     with migrate_tenant_context(migrate_engine, people.a) as conn:
         assert conn.execute(CLIENT_ROWS, {"id": client_id}).one().erased_at is not None
 
@@ -845,7 +858,7 @@ def test_reapply_without_the_ledger_settings_is_a_usage_error(
 ) -> None:
     monkeypatch.delenv("ZIF_ERASURE_LEDGER_BUCKET", raising=False)
     with pytest.raises(SystemExit) as exit_:
-        ledger.main(["reapply", "--reason", "restore drill"])
+        ledger_main(["reapply", "--reason", "restore drill"])
     assert exit_.value.code == 2
 
 
@@ -948,7 +961,7 @@ def test_a_listing_with_none_of_the_database_s_erasures_is_refused(
     foreign = ledger.Entry(uuid.uuid4(), uuid.uuid4(), datetime.now(UTC))
     storage.ledger_write(foreign.key, foreign.body())
     assert reapply(since) == 1
-    assert ledger.main(["reapply", "--reason", "restore drill"]) == 1  # the whole ledger too
+    assert ledger_main(["reapply", "--reason", "restore drill"]) == 1  # the whole ledger too
 
 
 # ZIF-58. FENCE (hostile policy, settle). Wrong impl: settle's re-applied-ending check scoped by
