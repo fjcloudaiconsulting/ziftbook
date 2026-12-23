@@ -644,8 +644,10 @@ def test_removing_a_member_cascades_their_time_off(people: People, app: FastAPI)
     assert len(rows(people.a)) == 1
 
 
-# 17. fence (lock order): a removal in flight for the block's member never lets a write through
-# with a stale member row, and never deadlocks against it.
+# 17. fence: a removal in flight for the block's member never lets a write through with a stale
+# member row. Dropping the row lock from member_user turns the 404 into a 201 or a 500, or (PATCH,
+# ended) the write never waits. All four go red only with the helper, which proves the write queued:
+# as a bare return, it can run after the removal commits and pass (ZIF-311).
 @pytest.mark.parametrize("holder_action", ["deleted", "ended"])
 @pytest.mark.parametrize("op", ["POST", "PATCH"])
 def test_a_write_waits_on_a_membership_removal_in_flight(
@@ -696,6 +698,11 @@ def test_a_write_waits_on_a_membership_removal_in_flight(
     assert (results[0].status_code, results[0].json()) == (404, {"code": "not_found"})
 
 
+# fence (lock order): PATCH takes the booking lock (51) before the member row, as a removal does.
+# The other way round deadlocks (40P01, a 500), but only with the helper, which proves the removal
+# queued while the PATCH held its locks: as a bare return, it can run after the PATCH and pass.
+# Either lock alone makes the removal queue, so dropping just one stays green here; dropping both
+# goes red on the helper ("never waited"). POST's order is not covered here (ZIF-311).
 def test_a_write_and_a_removal_of_the_same_member_never_deadlock(
     people: People, app: FastAPI, app_engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1746,8 +1753,10 @@ def test_an_edit_is_refused_only_over_an_appointment_it_newly_covers(
 
 
 # Z7. fence: the check and the write run under the booking lock. A booking writer holding it
-# commits an appointment; the block waits, then sees it and is refused. Kills: no lock on either
-# route (the write runs at once, cannot see the uncommitted booking, and saves).
+# commits an appointment; the block waits, then sees it and is refused. The helper is what proves
+# the block queued (ZIF-311). Without the lock both routes go red on it ("never waited"); with the
+# lock taken after the overlap check, the block saves over the appointment. With the helper as a
+# bare return both stay green: the block can run after the booking commits.
 @pytest.mark.parametrize("op", ["POST", "PATCH"])
 def test_a_block_waits_for_a_booking_in_flight_and_then_sees_it(
     people: People, app: FastAPI, app_engine: Engine, op: str
