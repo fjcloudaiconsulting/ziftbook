@@ -59,10 +59,15 @@ The suite's app engine (`app_engine` in `tests/conftest.py`) is pooled like the 
 its reset listener runs on check-in (ZB-31), and `close_idle_app_connections()` closes its idle
 connections for a test that needs the database to itself (the erasure ledger's `reapply`, a
 `TEMPLATE` copy). Keep it pooled. A NullPool app engine opens one Docker-forwarded PostgreSQL
-connection per request; at 18 workers that exhausts the Docker Desktop port forwarder's ephemeral
-ports to the container (`dial tcp <container>:5432: connect: cannot assign requested address`) and
-the suite fails with 500s from dropped connections (ZIF-296). `max_connections` is not involved:
-the suite peaks around 35 sessions.
+connection per request; a plain `-n auto` run on an 8-core laptop (8 workers) already exhausts the
+Docker Desktop port forwarder's ephemeral ports to the container
+(`dial tcp <container>:5432: connect: cannot assign requested address`), and the suite fails with
+500s from dropped connections: 60 failed and 515 errors, then 81 failed and 863 errors on main
+without the fix (ZIF-296). `max_connections` is not involved: the suite peaks around 35 sessions.
+
+Keep workers at or below the core count (`-n auto`, or `-n 4`): more workers than cores fails for
+a different reason, the photo isolation CPU deadline probes and the `test_logs` subprocess
+startup timeouts going red, a varying set each run.
 
 After adding tests or changing fixture costs, refresh the shard weights with
 `uv run pytest -n 4 --store-durations --clean-durations` from `backend/` and commit `.test_durations`

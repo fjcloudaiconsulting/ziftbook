@@ -138,14 +138,20 @@ def test_the_api_pool_and_its_idle_in_transaction_timeout_are_explicit(migrated:
 
 
 # ZIF-296 FENCE. Wrong impl: the test app engine on NullPool, one Docker-forwarded PostgreSQL
-# connection per request. At -n 18 the Docker Desktop port forwarder runs out of ephemeral ports
-# ("dial tcp 172.17.0.4:5432: connect: cannot assign requested address") and requests get 500s
-# from dropped connections. Pooled, a second session here reuses the first session's backend.
+# connection per request. A plain `-n auto` run on an 8-core laptop (8 workers) already exhausts
+# the Docker Desktop port forwarder's ephemeral ports ("dial tcp 172.17.0.4:5432: connect: cannot
+# assign requested address") and requests get 500s from dropped connections. Pooled, a second
+# session here reuses the first session's backend; its reset listener runs on check-in, so the
+# setting the first session committed is gone (wrong impl: no reset listener on the test engine).
 def test_the_test_app_engine_reuses_its_connection(app_engine: Engine) -> None:
-    with app_engine.connect() as first:
+    with app_engine.begin() as first:
         pid = first.scalar(text("SELECT pg_backend_pid()"))
+        first.execute(text("SET app.audit_review = 'on'"))
     with app_engine.connect() as second:
-        assert second.scalar(text("SELECT pg_backend_pid()")) == pid
+        reused = second.execute(
+            text("SELECT pg_backend_pid(), current_setting('app.audit_review', true)")
+        ).one()
+    assert tuple(reused) == (pid, "")
 
 
 def _backend_alive(pid: int) -> bool:
