@@ -100,10 +100,12 @@ describe("ZIF-305 no empty band under the plan banner", () => {
     const wrap = src.slice(start, start + 1200).match(/return \(\s*<div className=\{styles\.(\w+)\}>\s*<Banner/)?.[1];
     assert.ok(wrap, "PlanBanner wraps its Banner in a console.module.css class");
     assert.notEqual(wrap, "content", "the banner must not reuse the flex-growing .content");
-    const rule = css.match(new RegExp(`^\\.${wrap} \\{([^}]*)\\}`, "m"))?.[1];
-    assert.ok(rule, `.${wrap} has a top-level rule`);
-    assert.doesNotMatch(rule, /\bflex\b|\bflex-grow\b|\bflex-basis\b/);
-    assert.match(rule, /padding:/);
+    const rules = [...css.matchAll(new RegExp(`^[ \\t]*\\.${wrap} \\{([^}]*)\\}`, "gm"))].map((m) => m[1]);
+    assert.ok(rules.length >= 2, `.${wrap} has a top-level rule and a desktop rule`);
+    for (const rule of rules) {
+      assert.doesNotMatch(rule, /\bflex\b|\bflex-grow\b|\bflex-basis\b/);
+      assert.match(rule, /padding:/);
+    }
     assert.match(css, /^\.shell \{ min-height: 100dvh; display: flex; flex-direction: column; \}/m);
   });
 
