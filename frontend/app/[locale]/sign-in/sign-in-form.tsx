@@ -60,6 +60,12 @@ export function SignInForm({ turnstileSiteKey }: { turnstileSiteKey: string | nu
       setMessage({ tone: "error", text: t("suspended") });
     } else if (meaning === "paused") {
       setMessage({ tone: "error", text: t("paused") });
+    } else if (meaning === "use_admin") {
+      // Only after a correct password, like noTenant below: a platform admin who is in no business (ZIF-251).
+      setMessage({
+        tone: "error",
+        text: t.rich("useAdmin", { admin: (chunks) => <Link href="/admin/sign-in">{chunks}</Link> }),
+      });
     } else if (outcome.status === 403 && outcome.code === "no_tenant") {
       // Only after a correct password (the server checks it first): a client's own account, or a removed member's,
       // has no business. A plain link, a full page load: the account pages enforce their own policy (ZIF-146).

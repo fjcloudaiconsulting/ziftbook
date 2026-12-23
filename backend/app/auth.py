@@ -611,6 +611,14 @@ def sign_in(credentials: Credentials, request: Request, response: Response) -> S
     """
     account = check_credentials(credentials, request)
     if account.tenant_id is None:
+        # ZIF-251: only start_account knows a platform admin, and only from the hash just verified.
+        # Never committed: no account session starts here for anyone else either.
+        with SessionLocal() as session:
+            is_admin = (
+                start_account(session, request, account.user_id, account.password_hash) is None
+            )
+        if is_admin:
+            raise ApiError(403, "use_admin_sign_in", headers=account_cookie_cleared())
         raise ApiError(403, "no_tenant", headers=account_cookie_cleared())
     with tenant_context(account.tenant_id) as session:
         # account_by_email puts suspended businesses last, so this one is all the person has.
