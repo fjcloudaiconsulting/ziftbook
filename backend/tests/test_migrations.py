@@ -35,7 +35,7 @@ from tests.conftest import (
     migrate_tenant_context,
 )
 from tests.test_bookings_db import insert_booking, seed_service
-from tests.test_second_factor_db import PASS, enrolled, half_session, wrong
+from tests.test_second_factor_db import enrolled, half_session, wrong
 
 COLUMNS = text("SELECT column_name FROM information_schema.columns WHERE table_name = 'tenants'")
 TABLE_PRIVILEGE = "SELECT has_table_privilege('ziftbook_app', 'tenants', :priv)"
@@ -1110,8 +1110,6 @@ SELECT to_regclass('second_factors') IS NOT NULL,
        to_regprocedure('live_admin_user(bytea)') IS NOT NULL,
        to_regprocedure('totp_ciphertext(bytea)') IS NOT NULL,
        to_regprocedure('begin_totp_enrolment(bytea,bytea,bytea,bytea)') IS NOT NULL,
-       to_regprocedure('confirm_totp_enrolment(bytea,bytea,bigint,bytea[])') IS NOT NULL,
-       to_regprocedure('pass_second_factor(bytea,bytea,bigint)') IS NOT NULL,
        to_regprocedure('use_recovery_code(bytea,bytea)') IS NOT NULL,
        EXISTS (SELECT FROM information_schema.columns
                WHERE table_name = 'admin_sessions' AND column_name = 'second_factor_at')
@@ -1130,14 +1128,16 @@ def test_0039_round_trips_second_factors(
         command.downgrade(cfg, "0038")
         with migrate_engine.connect() as conn:
             before = conn.scalar(RESOLVE_DEF)
-            assert tuple(conn.execute(SECOND_FACTOR_OBJECTS).one()) == (False,) * 8
+            assert tuple(conn.execute(SECOND_FACTOR_OBJECTS).one()) == (False,) * 6
+            for sig in ONE_TRANSACTION:
+                assert conn.execute(DEFINER_STATE, {"signature": sig}).first() is None, sig
             assert tuple(conn.execute(RESOLVE_GRANTS).one()) == (True, False)
     finally:
         command.upgrade(cfg, "head")
     assert "factor_passed" in at_head and "factor_passed" not in before
     with migrate_engine.connect() as conn:
         assert conn.scalar(RESOLVE_DEF) == at_head
-        assert tuple(conn.execute(SECOND_FACTOR_OBJECTS).one()) == (True,) * 8
+        assert tuple(conn.execute(SECOND_FACTOR_OBJECTS).one()) == (True,) * 6
         assert tuple(conn.execute(RESOLVE_GRANTS).one()) == (True, False)
 
 
@@ -2098,12 +2098,17 @@ def test_0053_round_trips_the_invite_token_guard(
         )
 
 
-# ZIF-234 (0069): the three second-factor definers 0069 replaces, and what a failure count is.
-FAILURE_DEFINERS = (
+# ZIF-274 (0118): the definers that counted a code inside the transaction that checked it. Gone at
+# head, back at BEFORE_0118, where the round trips of 0069 and 0083 compare them.
+ONE_TRANSACTION = (
     "pass_second_factor(bytea,bytea,bigint)",
-    "use_recovery_code(bytea,bytea)",
     "confirm_totp_enrolment(bytea,bytea,bigint,bytea[])",
 )
+BEFORE_0118 = migration("0118_drop_one_transaction_second_factor.py").down_revision
+
+# ZIF-234 (0069): the three second-factor definers 0069 replaces, and what a failure count is.
+FAILURE_DEFINERS = (*ONE_TRANSACTION, "use_recovery_code(bytea,bytea)")
+PASS_0069 = text("SELECT outcome, failures FROM pass_second_factor(:id, :p, :step)")
 DEFINER_STATE = text("""
 SELECT pg_get_functiondef(p.oid) AS definition, p.prosrc, pg_get_function_result(p.oid) AS result,
        p.proowner::regrole::text AS owner,
@@ -2159,17 +2164,12 @@ def seed_failures(
 # new bodies an API connection that already ran the old ones cannot use. Injected by deleting the
 # downgrade's count UPDATE, then its `confirmed_at IS NOT NULL`, then the backfill, then
 # `SECURITY DEFINER` from one new header, then by restoring 0039's text with one character changed.
+# It runs from BEFORE_0118 and back: 0118 dropped two of the three.
 def test_0069_round_trips_the_failure_budget(
     app_engine: Engine, migrate_engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cfg = lock_timeout_config(monkeypatch)
     old_bodies = migration("0039_admin_second_factor.py").FUNCTIONS
-    with migrate_engine.connect() as conn:
-        at_head = {
-            sig: conn.execute(DEFINER_STATE, {"signature": sig}).one() for sig in FAILURE_DEFINERS
-        }
-    for row in at_head.values():
-        assert tuple(row)[3:] == DEFINER_ACCESS
     # (count, since the last pass, confirmed) at head -> the count 0039's functions get after the
     # downgrade. Unconfirmed: a pending enrolment's wrong confirm codes, which stay counted.
     downgraded = {
@@ -2191,13 +2191,21 @@ def test_0069_round_trips_the_failure_budget(
     e = enrolled(app_engine, migrate_engine)
     old_conn = app_engine.connect()
     try:
+        command.downgrade(cfg, BEFORE_0118)
+        with migrate_engine.connect() as conn:
+            expected = {
+                sig: conn.execute(DEFINER_STATE, {"signature": sig}).one()
+                for sig in FAILURE_DEFINERS
+            }
+        for row in expected.values():
+            assert tuple(row)[3:] == DEFINER_ACCESS
         command.downgrade(cfg, migration("0069_second_factor_failures_leak.py").down_revision)
         with migrate_engine.connect() as conn:
             assert conn.scalar(FAILURE_COLUMNS) == 0
             for sig in FAILURE_DEFINERS:
                 row = conn.execute(DEFINER_STATE, {"signature": sig}).one()
                 assert row.prosrc == dollar_body(old_bodies[sig]), sig
-                assert (row.result, *tuple(row)[3:]) == (at_head[sig].result, *DEFINER_ACCESS)
+                assert (row.result, *tuple(row)[3:]) == (expected[sig].result, *DEFINER_ACCESS)
             counts = {
                 key: conn.scalar(
                     text("SELECT failed_attempts FROM second_factors WHERE user_id = :u"),
@@ -2210,22 +2218,22 @@ def test_0069_round_trips_the_failure_budget(
         locked = seed_failures(migrate_engine, "failed_attempts", "10", confirmed=True)
         session = half_session(app_engine, migrate_engine, e.user_id)
         # An API connection runs 0039's body before the upgrade, and keeps running afterwards.
-        first = old_conn.execute(PASS, {"id": session, "p": wrong(), "step": None}).one()
+        first = old_conn.execute(PASS_0069, {"id": session, "p": wrong(), "step": None}).one()
         old_conn.commit()
         assert tuple(first) == ("failed", 1)
-    finally:
-        command.upgrade(cfg, "head")
-    try:
-        second = old_conn.execute(PASS, {"id": session, "p": wrong(), "step": None}).one()
+        command.upgrade(cfg, BEFORE_0118)
+        second = old_conn.execute(PASS_0069, {"id": session, "p": wrong(), "step": None}).one()
         old_conn.commit()
+        assert tuple(second) == ("failed", 2)
+        with migrate_engine.connect() as conn:
+            for sig in FAILURE_DEFINERS:
+                row = conn.execute(DEFINER_STATE, {"signature": sig}).one()
+                assert row.definition == expected[sig].definition, sig
+                assert tuple(row)[3:] == DEFINER_ACCESS
     finally:
         old_conn.close()
-    assert tuple(second) == ("failed", 2)
+        command.upgrade(cfg, "head")
     with migrate_engine.connect() as conn:
-        for sig in FAILURE_DEFINERS:
-            row = conn.execute(DEFINER_STATE, {"signature": sig}).one()
-            assert row.definition == at_head[sig].definition, sig
-            assert tuple(row)[3:] == DEFINER_ACCESS
         assert conn.scalar(FAILURE_COLUMNS) == 2
         state = {
             name: tuple(conn.execute(FAILURE_STATE, {"u": user_id}).one())
@@ -2272,16 +2280,19 @@ WHERE table_name = 'second_factors' AND column_name = 'charges'
 # keeps a replaced body; an upgrade whose functions run as the caller, search a caller's schema
 # first, are PUBLIC's, or are not the app's to call. Injected by deleting the downgrade's DROP
 # COLUMN, then its install(REPLACED_BEFORE), then `SECURITY DEFINER` from one header, then one
-# REVOKE.
+# REVOKE. It runs from BEFORE_0118 and back: 0118 dropped confirm_totp_enrolment.
 def test_0083_round_trips_the_charges(
     migrate_engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cfg = lock_timeout_config(monkeypatch)
     m = migration("0083_count_second_factor_first.py")
-    with migrate_engine.connect() as conn:
-        at_head = {sig: conn.execute(DEFINER_STATE, {"signature": sig}).one() for sig in m.REPLACED}
     try:
-        command.downgrade(cfg, migration("0083_count_second_factor_first.py").down_revision)
+        command.downgrade(cfg, BEFORE_0118)
+        with migrate_engine.connect() as conn:
+            expected = {
+                sig: conn.execute(DEFINER_STATE, {"signature": sig}).one() for sig in m.REPLACED
+            }
+        command.downgrade(cfg, m.down_revision)
         with migrate_engine.connect() as conn:
             assert conn.scalar(CHARGES_COLUMN) == 0
             gone = [
@@ -2293,17 +2304,18 @@ def test_0083_round_trips_the_charges(
                 assert row.prosrc == dollar_body(body), sig
                 assert tuple(row)[3:] == DEFINER_ACCESS, sig
         assert gone == [None] * len(CHARGE_DEFINERS)
+        command.upgrade(cfg, BEFORE_0118)
+        with migrate_engine.connect() as conn:
+            assert conn.scalar(CHARGES_COLUMN) == 1
+            for sig in CHARGE_DEFINERS:
+                row = conn.execute(DEFINER_STATE, {"signature": sig}).one()
+                assert tuple(row)[3:] == DEFINER_ACCESS, sig
+            for sig in m.REPLACED:
+                row = conn.execute(DEFINER_STATE, {"signature": sig}).one()
+                assert row.definition == expected[sig].definition, sig
+                assert tuple(row)[3:] == DEFINER_ACCESS, sig
     finally:
         command.upgrade(cfg, "head")
-    with migrate_engine.connect() as conn:
-        assert conn.scalar(CHARGES_COLUMN) == 1
-        for sig in CHARGE_DEFINERS:
-            row = conn.execute(DEFINER_STATE, {"signature": sig}).one()
-            assert tuple(row)[3:] == DEFINER_ACCESS, sig
-        for sig in m.REPLACED:
-            row = conn.execute(DEFINER_STATE, {"signature": sig}).one()
-            assert row.definition == at_head[sig].definition, sig
-            assert tuple(row)[3:] == DEFINER_ACCESS, sig
 
 
 # ZIF-261: 0083's downgrade bodies are what 0039 (begin) and 0069 (the others) wrote, verbatim, as
@@ -3802,3 +3814,40 @@ def test_0117_round_trips_is_admin_account(
     with migrate_engine.connect() as conn:
         row = conn.execute(DEFINER_STATE, {"signature": m.SIGNATURE}).one()
     assert tuple(row)[3:] == DEFINER_ACCESS
+
+
+# ZIF-274: 0118's downgrade bodies are 0069's pass_second_factor and 0083's confirm_totp_enrolment
+# (0069's keeps the charges in flight), verbatim, as CREATE.
+def test_0118_downgrade_restores_0069s_pass_and_0083s_confirm() -> None:
+    pass_, confirm = ONE_TRANSACTION
+    before = {
+        pass_: migration("0069_second_factor_failures_leak.py").FUNCTIONS[pass_],
+        confirm: migration("0083_count_second_factor_first.py").REPLACED[confirm],
+    }
+
+    assert migration("0118_drop_one_transaction_second_factor.py").DROPPED == {
+        sig: body.replace("CREATE OR REPLACE FUNCTION", "CREATE FUNCTION", 1)
+        for sig, body in before.items()
+    }
+
+
+# ZIF-274 FENCE (0118). Wrong impl: an upgrade that leaves either function behind, or a downgrade
+# that restores one with another owner or grant, or not at all. Injected by deleting the upgrade's
+# DROP, then the downgrade's GRANT, then its REVOKE.
+def test_0118_round_trips_the_one_transaction_functions(
+    migrate_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    m = migration("0118_drop_one_transaction_second_factor.py")
+    cfg = lock_timeout_config(monkeypatch)
+    try:
+        command.downgrade(cfg, m.down_revision)
+        with migrate_engine.connect() as conn:
+            for sig in ONE_TRANSACTION:
+                row = conn.execute(DEFINER_STATE, {"signature": sig}).one()
+                assert row.prosrc == dollar_body(m.DROPPED[sig]), sig
+                assert tuple(row)[3:] == DEFINER_ACCESS, sig
+    finally:
+        command.upgrade(cfg, "head")
+    with migrate_engine.connect() as conn:
+        for sig in ONE_TRANSACTION:
+            assert conn.execute(DEFINER_STATE, {"signature": sig}).first() is None, sig
