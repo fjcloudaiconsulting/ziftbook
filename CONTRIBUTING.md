@@ -155,7 +155,8 @@ Specifics:
   setting an invite's `token_hash` (0053), reading and deleting an erased client's contact hold (0064) with
   `client_money_owed` (0077), `mint_contact_email_token` (ZIF-232, 0086), and the retention functions
   `sweep_audit_events`, `sweep_admin_sessions`, `sweep_account_sessions` and `sweep_booking_origins` (0074, ZIF-235),
-  and `sweep_consent_origins` (0096, ZIF-156), and the billing writes (0103 and 0104, ZIF-78): `INSERT` and
+  `sweep_consent_origins` (0096, ZIF-156), and `sweep_calendar_busy_times` and `sweep_calendar_attempts` (0118,
+  ZIF-317), and the billing writes (0103 and 0104, ZIF-78): `INSERT` and
   `UPDATE` on `subscriptions`, `UPDATE (over_limit_since)` on `tenant_billing` and `UPDATE (access_paused_at)` on
   `memberships`.
   A worker still on `ziftbook_app` fails every sign-up, reset, invite and contact email confirmation email. The same
@@ -963,7 +964,12 @@ Deferred and scheduled work goes through the `jobs` table (`app/jobs.py`); there
   run goes on from it (a worker restart starts the pass again). It clears `ip` and `user_agent` of a consent a year
   after the client's answer for that purpose changed after it, granted to withdrawn or back (ZIF-156, the same walk,
   driven by 0098's index of withdrawals): a later row with the same answer changes nothing, the rows of the answer
-  that stands keep their proof however old, and the row, its wording, version, purpose and time always stay. The hour is a margin for readers whose transaction began before the sweep. Every table that stores an
+  that stands keep their proof however old, and the row, its wording, version, purpose and time always stay. The
+  hour is a margin for readers whose transaction began before the sweep. With no margin, on the same walk (ZIF-317),
+  it deletes Google busy times (`time_off`, `source = 'google'`) once they have ended, and
+  `google_calendar_oauth_attempts` once they have expired, in every state: neither can be used any more, so code that
+  finds an attempt gone treats it as expired. Busy times that have not ended stay whatever their connection's state,
+  and the sweep never touches manual time off or a calendar connection. Every table that stores an
   address or a browser is listed in `retention.COVERED` with its rule; a test compares it with the catalog, so a new
   one needs a rule (or a reasoned exemption) before it ships.
 - Payloads hold ids only; the handler loads what it needs inside `tenant_context(job.tenant_id)`. A job with no tenant
@@ -1393,7 +1399,7 @@ ZIF-38). An empty variable means the default: `env_ignore_empty=True` on the bas
 | `ZIF_APP_REVISION` | api, frontend | `dev` | no | no | Git sha of the build, baked into the backend and frontend images. |
 | `ZIF_SHOW_VERSION` | frontend | none | no | no | `true` shows the version line (`v0.27.1 · 315a9c5`) at the bottom of the console sidebar and More sheet and in the booking pages' footer. Only staging sets it. Read server-side per request, never `NEXT_PUBLIC_*`. |
 | `ZIF_HEALTHCHECK_URL` | worker | none | no | no | Pinged after every successful loop. |
-| `ZIF_RETENTION_HOLD_UNTIL` | worker | none | no | no | An incident's evidence hold (ZIF-235): a plain date, `YYYY-MM-DD`, from tomorrow to 90 days ahead, exclusive: the hold lasts until 00:00 UTC on that date. Until then the retention sweep keeps audit events, platform audit events, booking-event addresses and consent addresses; sessions, rate limits, contact email senders, admin sessions and account sessions are still swept. It shows in the `worker started` line, the worker logs a WARNING at startup, and every sweep line is a WARNING while it holds; at 00:00 UTC on its date it ends by itself. Today's date or an earlier one holds nothing and logs an ERROR at startup (a mistyped year shows). Any other value (`0`, a datetime, a number, more than 90 days ahead) never turns the hold off and never stops the worker: it holds until fixed, logs an ERROR at startup and on every sweep, and the worker withholds its healthcheck ping, so the alert fires until someone corrects it. Set it in the worker's environment (production and staging: the worker's ConfigMap in the infrastructure repository, then restart the worker; compose: `.env`), and remove it once the evidence is exported. |
+| `ZIF_RETENTION_HOLD_UNTIL` | worker | none | no | no | An incident's evidence hold (ZIF-235): a plain date, `YYYY-MM-DD`, from tomorrow to 90 days ahead, exclusive: the hold lasts until 00:00 UTC on that date. Until then the retention sweep keeps audit events, platform audit events, booking-event addresses and consent addresses; sessions, rate limits, contact email senders, admin sessions, account sessions, past Google busy times and expired calendar OAuth attempts are still swept. It shows in the `worker started` line, the worker logs a WARNING at startup, and every sweep line is a WARNING while it holds; at 00:00 UTC on its date it ends by itself. Today's date or an earlier one holds nothing and logs an ERROR at startup (a mistyped year shows). Any other value (`0`, a datetime, a number, more than 90 days ahead) never turns the hold off and never stops the worker: it holds until fixed, logs an ERROR at startup and on every sweep, and the worker withholds its healthcheck ping, so the alert fires until someone corrects it. Set it in the worker's environment (production and staging: the worker's ConfigMap in the infrastructure repository, then restart the worker; compose: `.env`), and remove it once the evidence is exported. |
 | `ZIF_IMAGE_TAG` | compose | none | yes | no | Release tag (`vX.Y.Z`) for the three GHCR images. |
 | `ZIF_API_URL` | frontend | none | yes | no | Backend base URL the web app proxies `/api` to. |
 | **Telemetry** | | | | | |

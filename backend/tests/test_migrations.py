@@ -3802,3 +3802,24 @@ def test_0117_round_trips_is_admin_account(
     with migrate_engine.connect() as conn:
         row = conn.execute(DEFINER_STATE, {"signature": m.SIGNATURE}).one()
     assert tuple(row)[3:] == DEFINER_ACCESS
+
+
+# ZIF-317 fence (0118). Kills: a downgrade that leaves a function behind; an upgrade whose function
+# runs as the caller, searches a caller's schema first, or is PUBLIC's or the app's.
+def test_0118_round_trips_the_calendar_retention_functions(
+    migrate_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    m = migration("0118_calendar_retention.py")
+    cfg = lock_timeout_config(monkeypatch)
+    try:
+        command.downgrade(cfg, m.down_revision)
+        with migrate_engine.connect() as conn:
+            for signature in m.FUNCTIONS:
+                assert conn.execute(DEFINER_STATE, {"signature": signature}).first() is None
+    finally:
+        command.upgrade(cfg, "head")
+    owner, _, *rest = DEFINER_ACCESS
+    with migrate_engine.connect() as conn:
+        for signature in m.FUNCTIONS:
+            row = conn.execute(DEFINER_STATE, {"signature": signature}).one()
+            assert tuple(row)[3:] == (owner, False, *rest)
