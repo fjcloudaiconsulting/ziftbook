@@ -611,7 +611,8 @@ def sign_in(credentials: Credentials, request: Request, response: Response) -> S
     """
     account = check_credentials(credentials, request)
     if account.tenant_id is None:
-        # ZIF-251: only start_account knows a platform admin, and only from the hash just verified.
+        # ZIF-251: start_account stays over a yes/no admin check (is_admin_account): it tells a
+        # stale hash (401) from a non-admin (403), where a yes/no check answers false for both.
         # Never committed: no account session starts here for anyone else either.
         with SessionLocal() as session:
             is_admin = (
