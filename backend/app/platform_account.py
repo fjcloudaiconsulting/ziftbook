@@ -308,8 +308,9 @@ HISTORY_IP_LIMIT = 30
 # business. Measured on a laptop with 50 bookings a business (ZIF-257), median: an account with 20
 # bookings takes 26 ms at 1,000 businesses, 202 ms at 10,000 and 408 ms at 20,000. One with 500
 # bookings takes 204 ms at 1,000 and 490 ms at 2,500: while bookings are few, Postgres reads all of
-# the account's bookings again at each business. An index on (booked_as, tenant_id) in place of the
-# one on booked_as cut that to 52 ms; past it, keep a list of each account's businesses.
+# the account's bookings again at each business. An index on (account, business) in place of the
+# account-only one (migration 0058) cut that to 52 ms; past it, keep a list of each account's
+# businesses.
 # 250 ms: people start to notice, and at HISTORY_IP_LIMIT one address keeps one of the API's 15
 # connections (main.POOL_SIZE and MAX_OVERFLOW) busy an eighth of the time. An ordinary account's
 # time grows in line with the businesses, so it leaves room to act.
