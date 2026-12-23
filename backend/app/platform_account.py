@@ -10,6 +10,8 @@ Logs: ids and outcome codes only; never an email, name, phone, token, hash or ad
 import base64
 import binascii
 import json
+import logging
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Annotated, Literal
@@ -25,6 +27,8 @@ from app.accounts import DisplayNameText, LinkRequest
 from app.db import SessionLocal
 from app.errors import ApiError, Error
 from app.services import Price
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/account", tags=["platform-account"])
 
@@ -296,11 +300,19 @@ HISTORY_SECTION = text(
 )
 Section = Literal["upcoming", "past"]
 HISTORY_WINDOW = timedelta(minutes=1)
-# Every call walks every business: about 6 ms at 1,000 businesses and 58 ms at 10,000 (measured on
-# the dev database, no bookings; ZIF-257 tracks walking only the person's own businesses). Per
-# account a minute, and per address, so many cheap accounts behind one address cost no more.
+# Every call walks every business, so its cost grows with their number. Per account a minute, and per
+# address, so many cheap accounts behind one address cost no more.
 HISTORY_LIMIT = 30
 HISTORY_IP_LIMIT = 30
+# A walk slower than this logs "history walk slow" (alerted): time to stop visiting every business.
+# Measured on a laptop with 50 bookings a business (ZIF-257), median: an account with 20 bookings
+# takes 26 ms at 1,000 businesses, 202 ms at 10,000 and 408 ms at 20,000. One with 500 bookings
+# takes 204 ms at 1,000 and 490 ms at 2,500: while bookings are few, Postgres reads all of the
+# account's bookings again at each business. An index on (booked_as, tenant_id) in place of the one
+# on booked_as cut that to 52 ms; past it, keep a list of each account's businesses.
+# 250 ms: people start to notice, and at HISTORY_IP_LIMIT one address keeps one of the API's 15
+# connections (main.POOL_SIZE) busy an eighth of the time. Growth is linear, so it leaves room to act.
+HISTORY_SLOW_MS = 250
 
 
 def cursor_of(starts_at: datetime, key: bytes, section: Section | None = None) -> str:
@@ -372,7 +384,12 @@ def history(
                 "after_starts_at": from_starts_at,
                 "after_key": from_key,
             }
+        session.connection()  # checked out first: a wait for the pool is not the walk's time
+        started = time.perf_counter()
         rows = session.execute(query, {"h": current.id_hash, "limit": limit + 1} | params).all()
+        duration_ms = round((time.perf_counter() - started) * 1000, 1)
+    if duration_ms > HISTORY_SLOW_MS:
+        logger.warning("history walk slow", extra={"duration_ms": duration_ms})
     rows = sorted(rows, key=lambda r: (r.starts_at, r.sort_key), reverse=section != "upcoming")
     page = rows[:limit]
     return HistoryPage(

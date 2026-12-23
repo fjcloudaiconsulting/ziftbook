@@ -1059,6 +1059,8 @@ loggers (`web.*`); Next's own stderr output (banners, SSR error traces) is not i
 - `contact email confirmed` (INFO, `tenant_id`, ZIF-232): a business's contact email was confirmed from its link;
   never the address or the link. `contact email link skipped` (WARNING, `reason` `invalid_address`, with the job's
   ids): a waiting address the PUT would refuse (one written around the API) is sent no link.
+- `history walk slow` (WARNING, `duration_ms`, ZIF-257): reading one person's history across every business took
+  longer than `platform_account.HISTORY_SLOW_MS`. The comment there has the measurements and what to do next.
 - CSP violations (ZIF-236, `app/csp_reports.py`): `csp violation` (INFO) with `report_format`, `directive`,
   `disposition`, `page` (the route template, `/[locale]/[slug]/book`, or `other`), `blocked` and `source` (a
   category: a CSP keyword, `self`, `media`, `upload`, a provider such as `stripe` or `cloudflare`, `extension`,
