@@ -312,7 +312,7 @@ def test_the_invoker_check_catches_one_and_ignores_comments(migrate_engine: Engi
     assert found == {"invoker_audit_reader", "atomic_audit_reader", "trigger_audit_reader"}
 
 
-# ---- 0074 and 0096: the worker's retention functions ----
+# ---- 0074, 0096 and 0118: the worker's retention functions ----
 
 SWEEPERS = {
     "sweep_audit_events()": "SELECT * FROM sweep_audit_events()",
@@ -320,6 +320,8 @@ SWEEPERS = {
     "sweep_account_sessions()": "SELECT * FROM sweep_account_sessions()",
     "sweep_booking_origins(uuid)": "SELECT * FROM sweep_booking_origins(NULL)",
     "sweep_consent_origins(uuid)": "SELECT * FROM sweep_consent_origins(NULL)",
+    "sweep_calendar_attempts(uuid)": "SELECT * FROM sweep_calendar_attempts(NULL)",
+    "sweep_calendar_busy_times(uuid)": "SELECT * FROM sweep_calendar_busy_times(NULL)",
 }
 
 
@@ -361,6 +363,8 @@ FROM pg_proc p WHERE p.oid = CAST(:f AS regprocedure)
         ("sweep_account_sessions()", ""),
         ("sweep_booking_origins(uuid)", "uuid"),
         ("sweep_consent_origins(uuid)", "uuid"),
+        ("sweep_calendar_attempts(uuid)", "uuid"),
+        ("sweep_calendar_busy_times(uuid)", "uuid"),
     ],
 )
 def test_a_retention_function_is_a_pinned_definer_whose_caller_chooses_no_period(
@@ -1058,7 +1062,9 @@ def test_a_call_clears_at_most_1000_and_the_next_resumes_in_the_same_business(
 
 
 # The walk's bounds: at most 200 businesses per call, so a call stays short however many there are.
-@pytest.mark.parametrize("function", sorted(BACKLOGS))
+@pytest.mark.parametrize(
+    "function", [*sorted(BACKLOGS), "sweep_calendar_attempts", "sweep_calendar_busy_times"]
+)
 def test_a_call_visits_at_most_200_businesses(
     migrate_engine: Engine, worker_engine: Engine, function: str
 ) -> None:
@@ -1237,6 +1243,8 @@ EXPECTED_WRITES = {
     "sweep_account_sessions": [("delete", "account_sessions")],
     "sweep_booking_origins": [("update", "booking_events")],
     "sweep_consent_origins": [("update", "consents")],
+    "sweep_calendar_attempts": [("delete", "google_calendar_oauth_attempts")],
+    "sweep_calendar_busy_times": [("delete", "time_off")],
 }
 DEFINITIONS = text("""
 SELECT p.proname, pg_get_functiondef(p.oid) FROM pg_proc p
