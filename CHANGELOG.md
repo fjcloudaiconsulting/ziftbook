@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.50.0](https://github.com/fjcloudaiconsulting/ziftbook/compare/v0.49.0...v0.50.0) (2026-12-23)
+
+
+### Features
+
+* **backend:** warn about guesses at an admin's password on business sign-in (ZIF-249) ([#522](https://github.com/fjcloudaiconsulting/ziftbook/issues/522)) ([83bee1c](https://github.com/fjcloudaiconsulting/ziftbook/commit/83bee1c7368f6ea247336105289327bf4dba3904))
+* **backend:** Warn when the client history walk is slow (ZIF-257) ([#527](https://github.com/fjcloudaiconsulting/ziftbook/issues/527)) ([cc799bb](https://github.com/fjcloudaiconsulting/ziftbook/commit/cc799bbbc9298f9b89464085691cf45fe98f5147))
+
+
+### Bug Fixes
+
+* **auth:** Tell a platform admin without a business to use the admin sign-in (ZIF-251) ([#528](https://github.com/fjcloudaiconsulting/ziftbook/issues/528)) ([f5a8106](https://github.com/fjcloudaiconsulting/ziftbook/commit/f5a810625dcf056a092a10f8d27dac56a089249d))
+* **ci:** scan cross-read tests recursively and narrow the route mapping (ZIF-303) ([#524](https://github.com/fjcloudaiconsulting/ziftbook/issues/524)) ([925c52f](https://github.com/fjcloudaiconsulting/ziftbook/commit/925c52ff9e1c9b93931dda0be42fcff155e174f1))
+* **web:** Console banner slot, inline banner links and one .body class (ZIF-305) ([#523](https://github.com/fjcloudaiconsulting/ziftbook/issues/523)) ([0b39c98](https://github.com/fjcloudaiconsulting/ziftbook/commit/0b39c98c59d49b9de9fda0ec7f5208315ca99e25))
+
 ## [0.49.0](https://github.com/fjcloudaiconsulting/ziftbook/compare/v0.48.0...v0.49.0) (2026-12-19)
 
 
