@@ -128,13 +128,20 @@ def test_the_pool_gauges_follow_checkouts_and_waiters(
     closed(metric_reader)
 
 
-# M6 guard: an engine without a queue pool (the tests' NullPool) exports no pool points.
+# M6 guard: an engine without a queue pool (NullPool, as the suite's short-lived engines use)
+# exports no pool points. Built here, not the suite's app_engine, which is pooled since ZIF-296.
 def test_a_pool_that_cannot_be_read_exports_nothing(
-    bound: None, metric_reader: InMemoryMetricReader, log_lines: Lines
+    migrated: None, metric_reader: InMemoryMetricReader, log_lines: Lines
 ) -> None:
-    assert points(metric_reader, "db.client.connection.count") == []
-    assert points(metric_reader, "db.client.connection.pending_requests") == []
-    assert not [line for line in log_lines() if "Callback failed" in line["msg"]]
+    engine = create_engine(os.environ["ZIF_DATABASE_URL"], poolclass=NullPool)
+    SessionLocal.configure(bind=engine)
+    try:
+        assert points(metric_reader, "db.client.connection.count") == []
+        assert points(metric_reader, "db.client.connection.pending_requests") == []
+        assert not [line for line in log_lines() if "Callback failed" in line["msg"]]
+    finally:
+        SessionLocal.configure(bind=None)
+        engine.dispose()
 
 
 # M9 guard: a count waits for the root commit, not a released savepoint, and a rollback drops it.
