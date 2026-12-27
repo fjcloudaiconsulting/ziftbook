@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 from httpx2 import Response
 from sqlalchemy import Engine, event, text
 
-from app import admin, admin_auth, auth, passwords, turnstile
+from app import admin, auth, passwords, turnstile
 from app.admin_auth import ADMIN_COOKIE, AdminSession, business
 from app.errors import ApiError
 from app.main import create_app
@@ -255,7 +255,7 @@ def test_distributed_admin_failures_ask_for_a_challenge(
     app: FastAPI, an_admin: uuid.UUID, log_lines: Callable[[], list[dict[str, Any]]]
 ) -> None:
     email = email_of(an_admin)
-    for _ in range(admin_auth.ADMIN_FAILURES_BEFORE_CHALLENGE):
+    for _ in range(auth.FAILURES_BEFORE_CHALLENGE):
         assert admin_sign_in(new_client(app), email, "wrong-password-123").status_code == 401
 
     blocked = admin_sign_in(new_client(app), email)
@@ -284,16 +284,16 @@ def test_distributed_admin_failures_ask_for_a_challenge(
 def test_only_the_failure_reaching_the_threshold_reports_it(app: FastAPI) -> None:
     email = fresh_email()
 
-    reached = [auth.count_failure(email, "admin_sign_in", 10) for _ in range(11)]
+    reached = [auth.count_failure(email) for _ in range(12)]
 
-    assert reached == [False] * 9 + [True, False]
+    assert reached == [False] * 10 + [True, False]
 
 
 def test_unknown_admin_email_asks_for_a_challenge_the_same_way(
     app: FastAPI, log_lines: Callable[[], list[dict[str, Any]]]
 ) -> None:
     email = fresh_email()
-    for _ in range(admin_auth.ADMIN_FAILURES_BEFORE_CHALLENGE):
+    for _ in range(auth.FAILURES_BEFORE_CHALLENGE):
         assert admin_sign_in(new_client(app), email).status_code == 401
 
     blocked = admin_sign_in(new_client(app), email)
@@ -307,7 +307,7 @@ def test_a_refused_admin_challenge_keeps_out_even_the_right_password(
     app: FastAPI, an_admin: uuid.UUID, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     email = email_of(an_admin)
-    for _ in range(admin_auth.ADMIN_FAILURES_BEFORE_CHALLENGE):
+    for _ in range(auth.FAILURES_BEFORE_CHALLENGE):
         admin_sign_in(new_client(app), email, "wrong-password-123")
     calls: list[tuple[str | None, str | None, str]] = []
 
@@ -368,7 +368,7 @@ def test_business_sign_in_failures_ask_admin_sign_in_for_a_challenge(
     app: FastAPI, an_admin: uuid.UUID
 ) -> None:
     email = email_of(an_admin)
-    for _ in range(admin_auth.ADMIN_FAILURES_BEFORE_CHALLENGE):
+    for _ in range(auth.FAILURES_BEFORE_CHALLENGE):
         assert business_sign_in(new_client(app), email, "wrong-password-123").status_code == 401
 
     blocked = admin_sign_in(new_client(app), email)
@@ -453,19 +453,15 @@ def test_admin_sign_in_failures_count_on_business_sign_in_for_every_kind_of_emai
     app: FastAPI, every_kind: dict[str, str]
 ) -> None:
     for email in every_kind.values():
-        for _ in range(admin_auth.ADMIN_FAILURES_BEFORE_CHALLENGE):
+        for _ in range(auth.FAILURES_BEFORE_CHALLENGE):
             assert admin_sign_in(new_client(app), email, "wrong-password-123").status_code == 401
-    left = auth.FAILURES_BEFORE_CHALLENGE - admin_auth.ADMIN_FAILURES_BEFORE_CHALLENGE
 
     answers = {
-        kind: [
-            answer(business_sign_in(new_client(app), email, "wrong-password-123"))
-            for _ in range(left + 1)
-        ]
+        kind: answer(business_sign_in(new_client(app), email, "wrong-password-123"))
         for kind, email in every_kind.items()
     }
 
-    assert answers == dict.fromkeys(every_kind, [WRONG] * left + [CHALLENGE])
+    assert answers == dict.fromkeys(every_kind, CHALLENGE)
 
 
 # fence (ZB-18): a wrong password on business sign-in runs the same statements and one hash for
@@ -595,8 +591,9 @@ def test_is_admin_account_needs_the_stored_hash_and_an_admin(
         (people.both, admin_hash),
         (None, None),
     ]
+    asks = text("SELECT is_admin_account(:user_id, :hash)")
     with app_engine.connect() as conn:
-        answers = [conn.scalar(auth.IS_ADMIN_ACCOUNT, {"user_id": u, "hash": h}) for u, h in asked]
+        answers = [conn.scalar(asks, {"user_id": u, "hash": h}) for u, h in asked]
 
     assert answers == [True, False, False, False, False, False]
 

@@ -55,6 +55,20 @@ Run the full suite with `cd backend && uv run pytest -n 4`. Each worker creates 
 use a separate base database name for each checkout. The serial safety check runs once in its own CI job with
 `uv run pytest -q tests/test_parallel_safety.py`.
 
+The suite's app engine (`app_engine` in `tests/conftest.py`) is pooled like the API's own engine:
+its reset listener runs on check-in (ZB-31), and `close_idle_app_connections()` closes its idle
+connections for a test that needs the database to itself (the erasure ledger's `reapply`, a
+`TEMPLATE` copy). Keep it pooled. A NullPool app engine opens one Docker-forwarded PostgreSQL
+connection per request; a plain `-n auto` run on an 8-core laptop (8 workers) already exhausts the
+Docker Desktop port forwarder's ephemeral ports to the container
+(`dial tcp <container>:5432: connect: cannot assign requested address`), and the suite fails with
+500s from dropped connections: 60 failed and 515 errors, then 81 failed and 863 errors on main
+without the fix (ZIF-296). `max_connections` is not involved: the suite peaks around 35 sessions.
+
+Keep workers at or below the core count (`-n auto`, or `-n 4`): more workers than cores fails for
+a different reason, the photo isolation CPU deadline probes and the `test_logs` subprocess
+startup timeouts going red, a varying set each run.
+
 After adding tests or changing fixture costs, refresh the shard weights with
 `uv run pytest -n 4 --store-durations --clean-durations` from `backend/` and commit `.test_durations`
 only after a green full run. The timings include setup, calls and teardown; worker startup and
@@ -155,7 +169,8 @@ Specifics:
   setting an invite's `token_hash` (0053), reading and deleting an erased client's contact hold (0064) with
   `client_money_owed` (0077), `mint_contact_email_token` (ZIF-232, 0086), and the retention functions
   `sweep_audit_events`, `sweep_admin_sessions`, `sweep_account_sessions` and `sweep_booking_origins` (0074, ZIF-235),
-  and `sweep_consent_origins` (0096, ZIF-156), and the billing writes (0103 and 0104, ZIF-78): `INSERT` and
+  `sweep_consent_origins` (0096, ZIF-156), and `sweep_calendar_busy_times` and `sweep_calendar_attempts` (0118,
+  ZIF-317), and the billing writes (0103 and 0104, ZIF-78): `INSERT` and
   `UPDATE` on `subscriptions`, `UPDATE (over_limit_since)` on `tenant_billing` and `UPDATE (access_paused_at)` on
   `memberships`.
   A worker still on `ziftbook_app` fails every sign-up, reset, invite and contact email confirmation email. The same
@@ -963,7 +978,12 @@ Deferred and scheduled work goes through the `jobs` table (`app/jobs.py`); there
   run goes on from it (a worker restart starts the pass again). It clears `ip` and `user_agent` of a consent a year
   after the client's answer for that purpose changed after it, granted to withdrawn or back (ZIF-156, the same walk,
   driven by 0098's index of withdrawals): a later row with the same answer changes nothing, the rows of the answer
-  that stands keep their proof however old, and the row, its wording, version, purpose and time always stay. The hour is a margin for readers whose transaction began before the sweep. Every table that stores an
+  that stands keep their proof however old, and the row, its wording, version, purpose and time always stay. The
+  hour is a margin for readers whose transaction began before the sweep. With no margin, on the same walk (ZIF-317),
+  it deletes Google busy times (`time_off`, `source = 'google'`) once they have ended, and
+  `google_calendar_oauth_attempts` once they have expired, in every state: neither can be used any more, so code that
+  finds an attempt gone treats it as expired. Busy times that have not ended stay whatever their connection's state,
+  and the sweep never touches manual time off or a calendar connection. Every table that stores an
   address or a browser is listed in `retention.COVERED` with its rule; a test compares it with the catalog, so a new
   one needs a rule (or a reasoned exemption) before it ships.
 - Payloads hold ids only; the handler loads what it needs inside `tenant_context(job.tenant_id)`. A job with no tenant
@@ -1042,12 +1062,12 @@ loggers (`web.*`); Next's own stderr output (banners, SSR error traces) is not i
   any other value, at startup and on every retention run, with the ping withheld).
 - Abuse events, ids and reasons only: `turnstile mismatch` (WARNING, `reason` `hostname` or `action`:
   a passing token solved on another host or for another form, as when `ZIF_APP_URL` doesn't name the
-  site's host); `admin sign-in failures` (WARNING, `target` `user:<id>`, once a window, when wrong
-  passwords reach the admin challenge's threshold on one of two counts: an email's on admin sign-in
-  itself, whoever's it is (`target` null for an unknown one), or a platform admin's on business and
-  account sign-in, which share a count (ZIF-249). The challenge adds both counts up, so it can come
-  first); `sign-in failures` (INFO, `target` the same: the second count reached the threshold for an
-  email that is no admin's);
+  site's host); `admin sign-in failures` (WARNING, `target` `user:<id>`, once a window, when a
+  platform admin's wrong passwords reach the challenge's threshold, counted over business, account and
+  admin sign-in and accepting an invite together (ZIF-249, ZIF-315). Also when the failure that reaches
+  it is on admin sign-in, whoever's email it is: `target` null for an unknown one); `sign-in failures`
+  (INFO, `target` the same: the failure that reached it was on another route, for an email that is no
+  admin's);
   `second factor failed` and `totp enrolment failed` (WARNING, `user_id`, `failures`: every wrong admin
   TOTP code, at sign-in or at enrolment confirm, logged before its check commits, so a check cut off
   after it answered still leaves a line; its attempt event and count are committed already (ZIF-261);
@@ -1393,7 +1413,7 @@ ZIF-38). An empty variable means the default: `env_ignore_empty=True` on the bas
 | `ZIF_APP_REVISION` | api, frontend | `dev` | no | no | Git sha of the build, baked into the backend and frontend images. |
 | `ZIF_SHOW_VERSION` | frontend | none | no | no | `true` shows the version line (`v0.27.1 · 315a9c5`) at the bottom of the console sidebar and More sheet and in the booking pages' footer. Only staging sets it. Read server-side per request, never `NEXT_PUBLIC_*`. |
 | `ZIF_HEALTHCHECK_URL` | worker | none | no | no | Pinged after every successful loop. |
-| `ZIF_RETENTION_HOLD_UNTIL` | worker | none | no | no | An incident's evidence hold (ZIF-235): a plain date, `YYYY-MM-DD`, from tomorrow to 90 days ahead, exclusive: the hold lasts until 00:00 UTC on that date. Until then the retention sweep keeps audit events, platform audit events, booking-event addresses and consent addresses; sessions, rate limits, contact email senders, admin sessions and account sessions are still swept. It shows in the `worker started` line, the worker logs a WARNING at startup, and every sweep line is a WARNING while it holds; at 00:00 UTC on its date it ends by itself. Today's date or an earlier one holds nothing and logs an ERROR at startup (a mistyped year shows). Any other value (`0`, a datetime, a number, more than 90 days ahead) never turns the hold off and never stops the worker: it holds until fixed, logs an ERROR at startup and on every sweep, and the worker withholds its healthcheck ping, so the alert fires until someone corrects it. Set it in the worker's environment (production and staging: the worker's ConfigMap in the infrastructure repository, then restart the worker; compose: `.env`), and remove it once the evidence is exported. |
+| `ZIF_RETENTION_HOLD_UNTIL` | worker | none | no | no | An incident's evidence hold (ZIF-235): a plain date, `YYYY-MM-DD`, from tomorrow to 90 days ahead, exclusive: the hold lasts until 00:00 UTC on that date. Until then the retention sweep keeps audit events, platform audit events, booking-event addresses and consent addresses; sessions, rate limits, contact email senders, admin sessions, account sessions, past Google busy times and expired calendar OAuth attempts are still swept. It shows in the `worker started` line, the worker logs a WARNING at startup, and every sweep line is a WARNING while it holds; at 00:00 UTC on its date it ends by itself. Today's date or an earlier one holds nothing and logs an ERROR at startup (a mistyped year shows). Any other value (`0`, a datetime, a number, more than 90 days ahead) never turns the hold off and never stops the worker: it holds until fixed, logs an ERROR at startup and on every sweep, and the worker withholds its healthcheck ping, so the alert fires until someone corrects it. Set it in the worker's environment (production and staging: the worker's ConfigMap in the infrastructure repository, then restart the worker; compose: `.env`), and remove it once the evidence is exported. |
 | `ZIF_IMAGE_TAG` | compose | none | yes | no | Release tag (`vX.Y.Z`) for the three GHCR images. |
 | `ZIF_API_URL` | frontend | none | yes | no | Backend base URL the web app proxies `/api` to. |
 | **Telemetry** | | | | | |

@@ -2098,13 +2098,13 @@ def test_0053_round_trips_the_invite_token_guard(
         )
 
 
-# ZIF-274 (0118): the definers that counted a code inside the transaction that checked it. Gone at
-# head, back at BEFORE_0118, where the round trips of 0069 and 0083 compare them.
+# ZIF-274 (0119): the definers that counted a code inside the transaction that checked it. Gone at
+# head, back at BEFORE_0119, where the round trips of 0069 and 0083 compare them.
 ONE_TRANSACTION = (
     "pass_second_factor(bytea,bytea,bigint)",
     "confirm_totp_enrolment(bytea,bytea,bigint,bytea[])",
 )
-BEFORE_0118 = migration("0118_drop_one_transaction_second_factor.py").down_revision
+BEFORE_0119 = migration("0119_drop_one_transaction_second_factor.py").down_revision
 
 # ZIF-234 (0069): the three second-factor definers 0069 replaces, and what a failure count is.
 FAILURE_DEFINERS = (*ONE_TRANSACTION, "use_recovery_code(bytea,bytea)")
@@ -2164,7 +2164,7 @@ def seed_failures(
 # new bodies an API connection that already ran the old ones cannot use. Injected by deleting the
 # downgrade's count UPDATE, then its `confirmed_at IS NOT NULL`, then the backfill, then
 # `SECURITY DEFINER` from one new header, then by restoring 0039's text with one character changed.
-# It runs from BEFORE_0118 and back: 0118 dropped two of the three.
+# It runs from BEFORE_0119 and back: 0119 dropped two of the three.
 def test_0069_round_trips_the_failure_budget(
     app_engine: Engine, migrate_engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2191,7 +2191,7 @@ def test_0069_round_trips_the_failure_budget(
     e = enrolled(app_engine, migrate_engine)
     old_conn = app_engine.connect()
     try:
-        command.downgrade(cfg, BEFORE_0118)
+        command.downgrade(cfg, BEFORE_0119)
         with migrate_engine.connect() as conn:
             expected = {
                 sig: conn.execute(DEFINER_STATE, {"signature": sig}).one()
@@ -2221,7 +2221,7 @@ def test_0069_round_trips_the_failure_budget(
         first = old_conn.execute(PASS_0069, {"id": session, "p": wrong(), "step": None}).one()
         old_conn.commit()
         assert tuple(first) == ("failed", 1)
-        command.upgrade(cfg, BEFORE_0118)
+        command.upgrade(cfg, BEFORE_0119)
         second = old_conn.execute(PASS_0069, {"id": session, "p": wrong(), "step": None}).one()
         old_conn.commit()
         assert tuple(second) == ("failed", 2)
@@ -2280,14 +2280,14 @@ WHERE table_name = 'second_factors' AND column_name = 'charges'
 # keeps a replaced body; an upgrade whose functions run as the caller, search a caller's schema
 # first, are PUBLIC's, or are not the app's to call. Injected by deleting the downgrade's DROP
 # COLUMN, then its install(REPLACED_BEFORE), then `SECURITY DEFINER` from one header, then one
-# REVOKE. It runs from BEFORE_0118 and back: 0118 dropped confirm_totp_enrolment.
+# REVOKE. It runs from BEFORE_0119 and back: 0119 dropped confirm_totp_enrolment.
 def test_0083_round_trips_the_charges(
     migrate_engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cfg = lock_timeout_config(monkeypatch)
     m = migration("0083_count_second_factor_first.py")
     try:
-        command.downgrade(cfg, BEFORE_0118)
+        command.downgrade(cfg, BEFORE_0119)
         with migrate_engine.connect() as conn:
             expected = {
                 sig: conn.execute(DEFINER_STATE, {"signature": sig}).one() for sig in m.REPLACED
@@ -2304,7 +2304,7 @@ def test_0083_round_trips_the_charges(
                 assert row.prosrc == dollar_body(body), sig
                 assert tuple(row)[3:] == DEFINER_ACCESS, sig
         assert gone == [None] * len(CHARGE_DEFINERS)
-        command.upgrade(cfg, BEFORE_0118)
+        command.upgrade(cfg, BEFORE_0119)
         with migrate_engine.connect() as conn:
             assert conn.scalar(CHARGES_COLUMN) == 1
             for sig in CHARGE_DEFINERS:
@@ -3816,28 +3816,49 @@ def test_0117_round_trips_is_admin_account(
     assert tuple(row)[3:] == DEFINER_ACCESS
 
 
-# ZIF-274: 0118's downgrade bodies are 0069's pass_second_factor and 0083's confirm_totp_enrolment
+# ZIF-317 fence (0118). Kills: a downgrade that leaves a function behind; an upgrade whose function
+# runs as the caller, searches a caller's schema first, or is PUBLIC's or the app's.
+def test_0118_round_trips_the_calendar_retention_functions(
+    migrate_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    m = migration("0118_calendar_retention.py")
+    cfg = lock_timeout_config(monkeypatch)
+    try:
+        command.downgrade(cfg, m.down_revision)
+        with migrate_engine.connect() as conn:
+            for signature in m.FUNCTIONS:
+                assert conn.execute(DEFINER_STATE, {"signature": signature}).first() is None
+    finally:
+        command.upgrade(cfg, "head")
+    owner, _, *rest = DEFINER_ACCESS
+    with migrate_engine.connect() as conn:
+        for signature in m.FUNCTIONS:
+            row = conn.execute(DEFINER_STATE, {"signature": signature}).one()
+            assert tuple(row)[3:] == (owner, False, *rest)
+
+
+# ZIF-274: 0119's downgrade bodies are 0069's pass_second_factor and 0083's confirm_totp_enrolment
 # (0069's keeps the charges in flight), verbatim, as CREATE.
-def test_0118_downgrade_restores_0069s_pass_and_0083s_confirm() -> None:
+def test_0119_downgrade_restores_0069s_pass_and_0083s_confirm() -> None:
     pass_, confirm = ONE_TRANSACTION
     before = {
         pass_: migration("0069_second_factor_failures_leak.py").FUNCTIONS[pass_],
         confirm: migration("0083_count_second_factor_first.py").REPLACED[confirm],
     }
 
-    assert migration("0118_drop_one_transaction_second_factor.py").DROPPED == {
+    assert migration("0119_drop_one_transaction_second_factor.py").DROPPED == {
         sig: body.replace("CREATE OR REPLACE FUNCTION", "CREATE FUNCTION", 1)
         for sig, body in before.items()
     }
 
 
-# ZIF-274 FENCE (0118). Wrong impl: an upgrade that leaves either function behind, or a downgrade
+# ZIF-274 FENCE (0119). Wrong impl: an upgrade that leaves either function behind, or a downgrade
 # that restores one with another owner or grant, or not at all. Injected by deleting the upgrade's
 # DROP, then the downgrade's GRANT, then its REVOKE.
-def test_0118_round_trips_the_one_transaction_functions(
+def test_0119_round_trips_the_one_transaction_functions(
     migrate_engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    m = migration("0118_drop_one_transaction_second_factor.py")
+    m = migration("0119_drop_one_transaction_second_factor.py")
     cfg = lock_timeout_config(monkeypatch)
     try:
         command.downgrade(cfg, m.down_revision)

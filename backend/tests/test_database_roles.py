@@ -248,9 +248,9 @@ def test_link_requests_queue_their_email_without_minting(
 # ZIF-232 (0086) adds the contact email mint on purpose: it takes a request id, never an address,
 # and the worker has no grant on the table itself. ZIF-235 (0074) adds the four retention
 # functions, on purpose: the API role must not run them, so they are the worker's own; ZIF-156
-# (0096) a fifth, sweep_consent_origins, for the same reason. ZIF-78 (0103, 0104) adds the billing
-# writes Stripe's webhooks and the people-limit sweep make: subscriptions, a business's over-limit
-# stamp and a member's pause.
+# (0096) a fifth, sweep_consent_origins, and ZIF-317 (0118) the two calendar ones, for the same
+# reason. ZIF-78 (0103, 0104) adds the billing writes Stripe's webhooks and the people-limit sweep
+# make: subscriptions, a business's over-limit stamp and a member's pause.
 def test_worker_role_holds_only_its_job_functions_in_its_own_right(
     migrate_engine: Engine,
 ) -> None:
@@ -289,6 +289,8 @@ def test_worker_role_holds_only_its_job_functions_in_its_own_right(
         " OUT older_events integer, OUT platform_failures integer,"
         " OUT platform_events integer) EXECUTE",
         "sweep_booking_origins(p_from uuid, OUT cleared integer, OUT next_tenant uuid) EXECUTE",
+        "sweep_calendar_attempts(p_from uuid, OUT cleared integer, OUT next_tenant uuid) EXECUTE",
+        "sweep_calendar_busy_times(p_from uuid, OUT cleared integer, OUT next_tenant uuid) EXECUTE",
         "sweep_consent_origins(p_from uuid, OUT cleared integer, OUT next_tenant uuid) EXECUTE",
         "tenant_billing.over_limit_since UPDATE",
     ]

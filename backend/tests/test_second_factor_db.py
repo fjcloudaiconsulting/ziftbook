@@ -1245,7 +1245,7 @@ CALLS = r"(?:\b(?:FROM|SELECT)\s+(?:public\.)?{name}\s*\(|\b{name}\s*\(\s*:)"
 
 # fence (ZIF-274): the one-transaction functions, which count inside the check, are gone: the app
 # role cannot call either, not even with the right code, so a code is always counted first. Kills a
-# migration that leaves one callable, or only revokes it. Injected by deleting 0118's REVOKE and
+# migration that leaves one callable, or only revokes it. Injected by deleting 0119's REVOKE and
 # DROP, then its DROP.
 @pytest.mark.parametrize(
     "sql",
@@ -1269,7 +1269,7 @@ def test_the_app_role_cannot_call_the_one_transaction_functions(
     assert isinstance(error.value.orig, UndefinedFunction)
 
 
-# fence (ZIF-261): no app code calls the one-transaction functions 0118 dropped (ZIF-274): such a
+# fence (ZIF-261): no app code calls the one-transaction functions 0119 dropped (ZIF-274): such a
 # route would answer 500. Kills a route that goes back to them.
 # Injected by restoring `FROM pass_second_factor(:id, :p, :step)` in the route, then
 # `FROM confirm_totp_enrolment(:id, :p, :step, :codes)`.

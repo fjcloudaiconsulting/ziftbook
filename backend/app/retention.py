@@ -12,15 +12,26 @@ Run hourly by the worker (app.worker), as ziftbook_worker, in batches of short t
   periods themselves (failed sign-ins 30 days, other audit events a year, booking-event addresses
   18 months after both the event and the appointment) and which only ziftbook_worker may call;
 - consent addresses (ZIF-156): through migration 0096's sweep_consent_origins, a year after the
-  client's answer for that purpose changed after them; the answer that stands keeps its proof.
+  client's answer for that purpose changed after them; the answer that stands keeps its proof;
+- past Google busy times and expired calendar OAuth attempts (ZIF-317): through migration 0118's
+  functions, at the first run after they end or expire. A calendar connection is never touched:
+  it holds the only credential that can revoke access at Google.
 
 MARGIN: a reader whose transaction began before the sweep's reads with an earlier now(); an hour
 is longer than any runtime transaction lives (30 s statement timeout, 60 s idle in transaction),
-so no reader can still see a swept row as live.
+so no reader can still see a swept row as live. The calendar steps keep no margin:
+
+- an expired OAuth attempt can no longer be used, whatever its state, so a reader that misses it
+  has the answer it would have a moment later: start again. The connect flow must hold to that:
+  use an attempt only while expires_at > now(), treat a missing one as expired, and look again
+  after the exchange with Google; if it is gone, store nothing and revoke the token just received;
+- a busy time that has ended blocks no time still to come. The sync must insert or update, never
+  only update (an event may be moved later after its row went), and leave out what has ended.
 
 During a hold (ZIF_RETENTION_HOLD_UNTIL, an incident's evidence) audit events, booking-event
-addresses and consent addresses are kept; sessions, rate limits, contact email senders and admin
-and account sessions, which are live state, are still swept.
+addresses and consent addresses are kept; sessions, rate limits, contact email senders, admin and
+account sessions, and the calendar rows (a disconnect deletes the same ones), which are live
+state, are still swept.
 
 A run stops between batches when the budget is spent, after MAX_BATCHES, or when the worker is
 stopping; whatever is left goes on the next run. Every statement is time-based, so a repeated,
@@ -98,6 +109,8 @@ ACCOUNT_SESSIONS = text("SELECT deleted FROM sweep_account_sessions()")
 AUDIT_EVENTS = text("SELECT * FROM sweep_audit_events()")
 BOOKING_ORIGINS = text("SELECT cleared, next_tenant FROM sweep_booking_origins(:start)")
 CONSENT_ORIGINS = text("SELECT cleared, next_tenant FROM sweep_consent_origins(:start)")
+BUSY_TIMES = text("SELECT cleared, next_tenant FROM sweep_calendar_busy_times(:start)")
+ATTEMPTS = text("SELECT cleared, next_tenant FROM sweep_calendar_attempts(:start)")
 
 
 @dataclass
@@ -115,6 +128,8 @@ class Swept:
     platform_events: int = 0
     booking_origins: int = 0
     consent_origins: int = 0
+    calendar_busy_times: int = 0
+    calendar_attempts: int = 0
     batches: int = 0
     complete: bool = False  # nothing left past its period (as far as this run could see)
     busy: bool = False  # another worker held the audit batch; it sweeps them
@@ -174,7 +189,7 @@ def _audit_events(swept: Swept) -> bool:
 
 
 class _Walk:
-    """The pass over the businesses for the booking-event (or consent) addresses, resumed call by
+    """The pass over the businesses for one of the functions that walk them, resumed call by
     call and run by run: a run that stops before the pass ends (budget, MAX_BATCHES) leaves its
     place here, and the next run goes on from it, so no business is starved. Back to the first
     business only once a call says the pass is complete. Per worker process: a restart starts a new
@@ -186,7 +201,7 @@ class _Walk:
         self.start: UUID | None = None
 
     def step(self) -> int:
-        """One call: the rows it cleared. start is None again once the pass is complete."""
+        """One call: the rows it changed or deleted. start is None again once the pass is over."""
         with SessionLocal.begin() as session:
             row = session.execute(self.statement, {"start": self.start}).one()
         self.start = row.next_tenant
@@ -195,6 +210,8 @@ class _Walk:
 
 WALK = _Walk(BOOKING_ORIGINS)
 CONSENT_WALK = _Walk(CONSENT_ORIGINS)
+BUSY_WALK = _Walk(BUSY_TIMES)
+ATTEMPT_WALK = _Walk(ATTEMPTS)
 
 
 def _booking_origins(swept: Swept) -> bool:
@@ -205,6 +222,16 @@ def _booking_origins(swept: Swept) -> bool:
 def _consent_origins(swept: Swept) -> bool:
     swept.consent_origins += CONSENT_WALK.step()
     return CONSENT_WALK.start is None
+
+
+def _calendar_busy_times(swept: Swept) -> bool:
+    swept.calendar_busy_times += BUSY_WALK.step()
+    return BUSY_WALK.start is None
+
+
+def _calendar_attempts(swept: Swept) -> bool:
+    swept.calendar_attempts += ATTEMPT_WALK.step()
+    return ATTEMPT_WALK.start is None
 
 
 @dataclass(frozen=True)
@@ -258,6 +285,8 @@ def sweep(should_stop: Callable[[], bool] = lambda: False, hold: Hold | None = N
         _contact_email_senders,
         _admin_sessions,
         _account_sessions,
+        _calendar_busy_times,
+        _calendar_attempts,
     ]
     if not held:
         steps += [_audit_events, _booking_origins, _consent_origins]
