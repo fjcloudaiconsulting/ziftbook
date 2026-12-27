@@ -1042,12 +1042,12 @@ loggers (`web.*`); Next's own stderr output (banners, SSR error traces) is not i
   any other value, at startup and on every retention run, with the ping withheld).
 - Abuse events, ids and reasons only: `turnstile mismatch` (WARNING, `reason` `hostname` or `action`:
   a passing token solved on another host or for another form, as when `ZIF_APP_URL` doesn't name the
-  site's host); `admin sign-in failures` (WARNING, `target` `user:<id>`, once a window, when wrong
-  passwords reach the admin challenge's threshold on one of two counts: an email's on admin sign-in
-  itself, whoever's it is (`target` null for an unknown one), or a platform admin's on business and
-  account sign-in, which share a count (ZIF-249). The challenge adds both counts up, so it can come
-  first); `sign-in failures` (INFO, `target` the same: the second count reached the threshold for an
-  email that is no admin's);
+  site's host); `admin sign-in failures` (WARNING, `target` `user:<id>`, once a window, when a
+  platform admin's wrong passwords reach the challenge's threshold, counted over business, account and
+  admin sign-in and accepting an invite together (ZIF-249, ZIF-315). Also when the failure that reaches
+  it is on admin sign-in, whoever's email it is: `target` null for an unknown one); `sign-in failures`
+  (INFO, `target` the same: the failure that reached it was on another route, for an email that is no
+  admin's);
   `second factor failed` and `totp enrolment failed` (WARNING, `user_id`, `failures`: every wrong admin
   TOTP code, at sign-in or at enrolment confirm, logged before its check commits, so a check cut off
   after it answered still leaves a line; its attempt event and count are committed already (ZIF-261);

@@ -276,15 +276,10 @@ def accept(body: AcceptInvite, request: Request, response: Response) -> auth.Ses
         if len(body.password) > passwords.MAX_PASSWORD or not passwords.verify(
             found.password_hash, body.password
         ):
-            auth.count_failure(found.email)
+            target = f"user:{found.user_id}"
+            auth.report_failure(found.email, target)
             with SessionLocal.begin() as session:
-                auth.record(
-                    session,
-                    request,
-                    "sign_in_failed",
-                    actor_user_id=None,
-                    target=f"user:{found.user_id}",
-                )
+                auth.record(session, request, "sign_in_failed", actor_user_id=None, target=target)
             raise ApiError(401, "invalid_credentials")
     # The invite's person signs in here: whoever's account session this browser held ends, on
     # every later outcome (ZIF-146, one browser, one person).
