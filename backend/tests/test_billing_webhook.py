@@ -640,10 +640,17 @@ def test_an_event_whose_job_gave_up_is_re_armed_for_three_days(
                 )
             )
 
+    shifts = 0
+
     def an_hour_passes() -> None:  # the re-armed jobs' keys name an earlier hour
+        # A suffix fresh per call: a fixed one collides with a key an earlier call renamed when
+        # Postgres updates the unsuffixed row first (uq_jobs_dedupe_key, ZIF-312).
+        nonlocal shifts
+        shifts += 1
         sql(
-            "UPDATE jobs SET dedupe_key = dedupe_key || '-earlier' WHERE dedupe_key LIKE :k",
+            "UPDATE jobs SET dedupe_key = dedupe_key || :suffix WHERE dedupe_key LIKE :k",
             k=REARMED,
+            suffix=f"-earlier-{shifts}",
         )
 
     gave_up = "UPDATE jobs SET attempts = 5 WHERE kind = 'billing.event' AND "

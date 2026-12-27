@@ -18,7 +18,7 @@ export function accountSignInOutcome(
 ): "ok" | "invalid" | "unavailable" | "challenge" | "try_later" | "error" {
   if (status === 403 && code === "account_unavailable") return "unavailable";
   const outcome = signInOutcome(status, code, hasSiteKey);
-  return outcome === "suspended" || outcome === "paused" ? "error" : outcome;
+  return outcome === "suspended" || outcome === "paused" || outcome === "use_admin" ? "error" : outcome;
 }
 
 // --- Your bookings (GET /api/account/history) ---

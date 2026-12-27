@@ -25,9 +25,13 @@ test("backend files the frontend tests read run the backend and the frontend", (
   }
 });
 
-test("frontend files and route directories read by backend tests run both apps", () => {
-  for (const path of ["frontend/lib/placeholders.ts", "frontend/app/[locale]", "frontend/app/[locale]/new-route/page.tsx", "frontend/app/[locale]/(console)/settings/page.tsx"]) {
-    assert.deepEqual(affected([path]), { ...none, backend: true, frontend: true, repo: true }, path);
+test("frontend files the backend tests read run the backend and the frontend", () => {
+  assert.deepEqual(affected(["frontend/lib/placeholders.ts"]), { ...none, backend: true, frontend: true, repo: true });
+});
+
+test("route changes under app/[locale] run the frontend job only", () => {
+  for (const path of ["frontend/app/[locale]", "frontend/app/[locale]/new-route/page.tsx", "frontend/app/[locale]/(console)/settings/page.tsx"]) {
+    assert.deepEqual(affected([path]), { ...none, frontend: true, repo: true }, path);
   }
   assert.deepEqual(affected(["frontend/app/[locale]-other/page.tsx"]), { ...none, frontend: true, repo: true });
 });
@@ -65,7 +69,7 @@ test("every cross-tree path in app tests triggers the suite that reads it", () =
   for (const [suite, other, suffix] of [["backend", "frontend", ".py"], ["frontend", "backend", ".mjs"]]) {
     const directory = new URL(`${suite}/tests/`, root);
     const found = new Set();
-    for (const file of readdirSync(directory).filter((name) => name.endsWith(suffix))) {
+    for (const file of readdirSync(directory, { recursive: true }).filter((name) => name.endsWith(suffix))) {
       for (const path of crossReads(readFileSync(new URL(file, directory), "utf8"), other)) {
         found.add(path);
         assertMapped(path, suite, `${suite}/tests/${file}`);

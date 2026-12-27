@@ -8,7 +8,7 @@ import secrets
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import Annotated, Any, Literal, get_args
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Request, Response
@@ -34,13 +34,9 @@ SIGN_IN_WINDOW = timedelta(minutes=15)
 PER_ADDRESS_LIMIT = 10
 # ZB-18: one more than one address gets across those routes, so one address alone never challenges
 # an account through them. Admin sign-in's too: an admin's password works on both sign-in routes,
-# both challenges count both routes' failures, and a threshold of its own for admins would tell who
-# is one.
+# they share one count of failures (count_failure), and a threshold of its own for admins would
+# tell who is one.
 FAILURES_BEFORE_CHALLENGE = PER_ADDRESS_LIMIT + 1
-# Every action that counts wrong passwords (count_failure). Each challenge adds them all up, for
-# every email alike: guesses spread over the routes get no further than one route allows.
-PasswordAction = Literal["sign_in", "admin_sign_in"]
-PASSWORD_ACTIONS: tuple[PasswordAction, ...] = get_args(PasswordAction)
 COOKIE = "__Host-session"  # __Host-: Secure, Path=/ and no Domain, so no subdomain can set it
 # ZIF-146: the person's own account session, beside the business one: no tenant, no role, its own
 # table (0057), reached only through definer functions. No console route reads it.
@@ -512,7 +508,7 @@ def limit_attempt(email: str, turnstile_token: str | None, ip: str | None) -> No
     """
     if limits.hit({attempt_key(email, ip): PER_ADDRESS_LIMIT}, SIGN_IN_WINDOW):
         raise ApiError(429, "rate_limited")
-    require_challenge("sign_in", email, turnstile_token, ip, FAILURES_BEFORE_CHALLENGE)
+    require_challenge("sign_in", email, turnstile_token, ip)
 
 
 def attempt_key(email: str, ip: str | None) -> str:
@@ -522,32 +518,54 @@ def attempt_key(email: str, ip: str | None) -> str:
     return limits.email_key("sign_in", f"{email}|{limits.ip_key('sign_in', ip)}")
 
 
-def require_challenge(
-    action: str, email: str, turnstile_token: str | None, ip: str | None, threshold: int
-) -> None:
-    """429 challenge_required once email's recent failures (count_failure), summed over
-    PASSWORD_ACTIONS, reach threshold, unless turnstile_token passes for action. Only reads the
-    failures."""
-    failures = limits.count_all(
-        [limits.email_key(f"{counted}_failed", email) for counted in PASSWORD_ACTIONS],
-        SIGN_IN_WINDOW,
-    )
+def failures_key(email: str) -> str:
+    """The one count of wrong passwords for email, whichever route they came by (ZIF-315): guesses
+    spread over the routes get no further than one route allows, and the failure that starts the
+    challenge is one exact number, so it warns once."""
+    return limits.email_key("sign_in_failed", email)
+
+
+def require_challenge(action: str, email: str, turnstile_token: str | None, ip: str | None) -> None:
+    """429 challenge_required once email's recent failures (count_failure) reach
+    FAILURES_BEFORE_CHALLENGE, unless turnstile_token passes for action. Only reads the failures."""
+    failures = limits.count(failures_key(email), SIGN_IN_WINDOW)
     # No token is refused before verify(): with Turnstile switched off, verify() passes anything.
-    if failures >= threshold and (
+    if failures >= FAILURES_BEFORE_CHALLENGE and (
         not turnstile_token or not turnstile.verify(turnstile_token, ip, action=action)
     ):
         raise ApiError(429, "challenge_required")
 
 
-def count_failure(
-    email: str, action: PasswordAction = "sign_in", threshold: int = FAILURES_BEFORE_CHALLENGE
-) -> bool:
-    """A wrong password for email (an unknown email too): one more towards its challenge. Only a
-    PASSWORD_ACTIONS action: any other would count toward no challenge.
+def count_failure(email: str) -> bool:
+    """A wrong password for email (an unknown email too): one more towards its challenge. True when
+    this failure is the one that starts it: exactly one is, however many land at once."""
+    return limits.charge(failures_key(email), SIGN_IN_WINDOW) == FAILURES_BEFORE_CHALLENGE
 
-    True when this failure is the one that reaches threshold.
+
+# Whether the email's account is a platform admin's (0117). It reads the stored hash itself: the one
+# a caller checked is stale once a reset lands. One row for an unknown email too, and the same call.
+IS_ADMIN_EMAIL = text("""
+SELECT is_admin_account(a.user_id, a.password_hash)
+FROM (SELECT) one LEFT JOIN account_by_email(:email) a ON true
+""")
+
+
+def report_failure(email: str, target: str | None) -> None:
+    """count_failure, and one line logged when this failure starts the challenge: a warning for a
+    platform admin's email. For every route but admin sign-in, which warns whoever's email it is.
+
+    The lookup is asked for every email that gets there, an unknown one too, and one line is logged
+    whatever the answer: the work tells no one who is an admin (ZIF-249). Call it before anything
+    else that can fail: no later failure in the window reports it.
     """
-    return limits.charge(limits.email_key(f"{action}_failed", email), SIGN_IN_WINDOW) == threshold
+    if not count_failure(email):
+        return
+    with SessionLocal.begin() as session:
+        is_admin = session.scalar(IS_ADMIN_EMAIL, {"email": email})
+    if is_admin:
+        logger.warning("admin sign-in failures", extra={"target": target})
+    else:
+        logger.info("sign-in failures", extra={"target": target})
 
 
 def check_credentials(credentials: Credentials, request: Request) -> Row[Any]:
@@ -570,10 +588,10 @@ def check_credentials(credentials: Credentials, request: Request) -> Row[Any]:
         ).first()
     # No database connection is held while hashing.
     if not passwords.verify(account.password_hash if account else None, credentials.password):
-        count_failure(credentials.email)
+        target = f"user:{account.user_id}" if account else None
+        report_failure(credentials.email, target)
         # One insert either way; the account, if any, only as its id. Never the email typed.
         with SessionLocal.begin() as session:
-            target = f"user:{account.user_id}" if account else None
             record(session, request, "sign_in_failed", actor_user_id=None, target=target)
         raise ApiError(401, "invalid_credentials")
     assert account is not None
@@ -593,6 +611,15 @@ def sign_in(credentials: Credentials, request: Request, response: Response) -> S
     """
     account = check_credentials(credentials, request)
     if account.tenant_id is None:
+        # ZIF-251: start_account stays over a yes/no admin check (is_admin_account): it tells a
+        # stale hash (401) from a non-admin (403), where a yes/no check answers false for both.
+        # Never committed: no account session starts here for anyone else either.
+        with SessionLocal() as session:
+            is_admin = (
+                start_account(session, request, account.user_id, account.password_hash) is None
+            )
+        if is_admin:
+            raise ApiError(403, "use_admin_sign_in", headers=account_cookie_cleared())
         raise ApiError(403, "no_tenant", headers=account_cookie_cleared())
     with tenant_context(account.tenant_id) as session:
         # account_by_email puts suspended businesses last, so this one is all the person has.

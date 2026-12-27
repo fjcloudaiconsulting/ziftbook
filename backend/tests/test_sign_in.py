@@ -361,6 +361,76 @@ def test_without_a_business_a_correct_password_is_the_only_way_to_learn_it(
     assert (response.status_code, response.json()) == (403, {"code": "no_tenant"})
 
 
+def account_sessions_of(migrate_engine: Engine, user_id: uuid.UUID) -> int:
+    with migrate_engine.connect() as conn:
+        count: int = conn.scalar(
+            text("SELECT count(*) FROM account_sessions WHERE user_id = :u"), {"u": user_id}
+        )
+    return count
+
+
+# fence (ZIF-251): the admin check asks start_account_session, which starts a session for anyone
+# else. Kills a check that commits: a refused sign-in would leave an account session behind.
+def test_a_refused_sign_in_without_a_business_leaves_no_account_session(
+    stranger: uuid.UUID, client: TestClient, migrate_engine: Engine
+) -> None:
+    assert sign_in(client, email_of(stranger)).json() == {"code": "no_tenant"}
+
+    assert account_sessions_of(migrate_engine, stranger) == 0
+
+
+def make_admin(migrate_engine: Engine, user_id: uuid.UUID) -> None:
+    """Goes with the user (ON DELETE CASCADE)."""
+    with migrate_engine.begin() as conn:
+        conn.execute(text("INSERT INTO platform_admins (user_id) VALUES (:u)"), {"u": user_id})
+
+
+# fence (ZIF-251): kills the removed-member answer for a platform admin with no business, telling
+# who is an admin before the password is right, and starting a session of any kind for them.
+def test_a_platform_admin_without_a_business_is_sent_to_the_admin_sign_in(
+    stranger: uuid.UUID, client: TestClient, migrate_engine: Engine
+) -> None:
+    make_admin(migrate_engine, stranger)
+
+    wrong = sign_in(client, email_of(stranger), "not-the-password-1")
+    right = sign_in(client, email_of(stranger))
+
+    assert (wrong.status_code, wrong.json()) == (401, {"code": "invalid_credentials"})
+    assert (right.status_code, right.json()) == (403, {"code": "use_admin_sign_in"})
+    assert not client.cookies
+    assert account_sessions_of(migrate_engine, stranger) == 0
+
+
+# fence (ZIF-251): a password reset while it was being checked is no longer the right one. Kills
+# answering by user id alone, which would tell the old password's holder that this is an admin.
+@pytest.mark.parametrize("is_admin", [True, False])
+def test_without_a_business_a_password_reset_meanwhile_is_a_401(
+    stranger: uuid.UUID,
+    client: TestClient,
+    migrate_engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    is_admin: bool,
+) -> None:
+    if is_admin:
+        make_admin(migrate_engine, stranger)
+    verify, reset_to = passwords.verify, passwords.hash_password("another-password-1")
+
+    def verify_then_reset(stored: str | None, password: str) -> bool:
+        matched = verify(stored, password)
+        with migrate_engine.begin() as conn:
+            conn.execute(
+                text("UPDATE password_credentials SET hash = :h WHERE user_id = :u"),
+                {"h": reset_to, "u": stranger},
+            )
+        return matched
+
+    monkeypatch.setattr(passwords, "verify", verify_then_reset)
+
+    response = sign_in(client, email_of(stranger))
+
+    assert (response.status_code, response.json()) == (401, {"code": "invalid_credentials"})
+
+
 def test_signing_in_replaces_the_session_the_browser_already_had(
     people: People, client: TestClient, app_engine: Engine
 ) -> None:

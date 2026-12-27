@@ -283,7 +283,10 @@ def test_a_failed_recording_leaves_assignments_unchanged(
     assert pairs(people.a) == before
 
 
-# 11. fence: a removal in flight makes the assignment a 422, never a foreign key 500.
+# 11. fence: a removal in flight makes the assignment a 422, never a foreign key 500 (deleted) or an
+# assigned ex-member (ended). Dropping the row lock from lock_members gives exactly those two, but
+# only with the helper, which proves the assignment queued: as a bare return, it can run after the
+# removal commits and pass (ZIF-311).
 @pytest.mark.parametrize("holder_action", ["deleted", "ended"])
 def test_an_assignment_waits_on_a_removal_in_flight(
     people: People,
@@ -325,7 +328,10 @@ def test_an_assignment_waits_on_a_removal_in_flight(
     assert pairs(people.a) == []
 
 
-# 12. fence: a removal after the member lock waits, then cascades the fresh assignment.
+# 12. fence: a removal after the member lock waits, then deletes the fresh assignment. The helper is
+# what proves it queued (ZIF-311). Dropping the row lock from lock_members goes red on the helper
+# ("never waited"); dropping it from members.target leaves the assignment behind. With the helper as
+# a bare return both stay green: the removal can run after the save commits.
 def test_a_removal_waits_on_an_assignment_in_flight(
     people: People, owner: TestClient, app_engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -93,21 +93,6 @@ def test_limits_count_reads_without_writing(action: str) -> None:
     assert limits.count(f"{action}:k", timedelta(minutes=15)) == 1
 
 
-# ZB-18. Wrong impls: a count of one key only, of keys it was not given, or of an expired window.
-def test_count_all_adds_up_the_live_windows_of_its_keys(action: str, app_engine: Engine) -> None:
-    once, twice, expired, other = (f"{action}:{n}" for n in ("once", "twice", "expired", "other"))
-    limits.hit({once: 5, twice: 5, expired: 5, other: 5}, WINDOW)
-    limits.hit({twice: 5}, WINDOW)
-    with app_engine.begin() as conn:
-        conn.execute(
-            text("UPDATE rate_limits SET window_start = now() - :w WHERE key = :k"),
-            {"w": WINDOW + timedelta(seconds=1), "k": expired},
-        )
-
-    assert limits.count_all([once, twice, expired, f"{action}:absent"], WINDOW) == 3
-    assert limits.count_all([f"{action}:absent"], WINDOW) == 0
-
-
 def test_count_ignores_a_window_hit_would_start_again(action: str, app_engine: Engine) -> None:
     key = f"{action}:k"
     limits.hit({key: 5}, WINDOW)
@@ -694,7 +679,6 @@ CALLS: dict[str, Callable[[str, timedelta], Any]] = {
     "charge": lambda key, window: limits.charge(key, window),
     "refund": lambda key, window: limits.refund([key], window),
     "count": lambda key, window: limits.count(key, window),
-    "count_all": lambda key, window: limits.count_all([key], window),
 }
 
 
@@ -709,7 +693,7 @@ def test_a_window_longer_than_the_sweep_keeps_is_refused(action: str, call: str)
         CALLS[call](f"{action}:k", LONGER)
 
 
-@pytest.mark.parametrize("call", ["hit", "charge", "refund", "count", "count_all"])
+@pytest.mark.parametrize("call", ["hit", "charge", "refund", "count"])
 def test_the_longest_window_is_accepted(action: str, call: str) -> None:
     CALLS[call](f"{action}:k", limits.MAX_WINDOW)
 

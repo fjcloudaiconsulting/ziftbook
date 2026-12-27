@@ -20,8 +20,7 @@ export function affected(paths) {
     if (DOCS.test(path)) continue;
     // The repo checks scan the whole tree (env names and docs, catalogs, Docker Hub references).
     jobs.repo = true;
-    // The backend also scans this route directory to check reserved business slugs.
-    if (CROSS_READS.has(path) || /^frontend\/app\/\[locale\](?:\/|$)/.test(path)) jobs.backend = jobs.frontend = true;
+    if (CROSS_READS.has(path)) jobs.backend = jobs.frontend = true;
     else if (path.startsWith("backend/")) jobs.backend = true;
     else if (path.startsWith("frontend/")) jobs.frontend = true;
     else if (path.startsWith("landing/")) jobs.landing = true;

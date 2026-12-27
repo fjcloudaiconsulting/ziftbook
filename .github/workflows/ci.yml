@@ -52,12 +52,6 @@ jobs:
           git rev-parse -q --verify HEAD^2 >/dev/null || { echo "expected the pull request merge commit" >&2; exit 1; }
           # Never echo the paths: a file name is PR input, and on stdout `::add-mask::true` would blank every output.
           git diff --name-only --no-renames HEAD^1 HEAD > "$RUNNER_TEMP/changed"
-          # backend/tests/test_tenants.py reads the top-level route folders: adding, renaming or removing one runs it.
-          routes() {
-            git --literal-pathspecs ls-tree -d --name-only "$1" -- \
-              'frontend/app/[locale]/' 'frontend/app/[locale]/(console)/'
-          }
-          [ "$(routes HEAD^1)" = "$(routes HEAD)" ] || echo backend/tests/test_tenants.py >> "$RUNNER_TEMP/changed"
           node scripts/ci-changes.mjs < "$RUNNER_TEMP/changed" | tee -a "$GITHUB_OUTPUT"
 
   repo:

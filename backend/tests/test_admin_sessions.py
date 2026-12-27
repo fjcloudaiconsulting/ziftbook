@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 from httpx2 import Response
 from sqlalchemy import Engine, event, text
 
-from app import admin, admin_auth, auth, passwords, turnstile
+from app import admin, auth, passwords, turnstile
 from app.admin_auth import ADMIN_COOKIE, AdminSession, business
 from app.errors import ApiError
 from app.main import create_app
@@ -255,7 +255,7 @@ def test_distributed_admin_failures_ask_for_a_challenge(
     app: FastAPI, an_admin: uuid.UUID, log_lines: Callable[[], list[dict[str, Any]]]
 ) -> None:
     email = email_of(an_admin)
-    for _ in range(admin_auth.ADMIN_FAILURES_BEFORE_CHALLENGE):
+    for _ in range(auth.FAILURES_BEFORE_CHALLENGE):
         assert admin_sign_in(new_client(app), email, "wrong-password-123").status_code == 401
 
     blocked = admin_sign_in(new_client(app), email)
@@ -284,16 +284,16 @@ def test_distributed_admin_failures_ask_for_a_challenge(
 def test_only_the_failure_reaching_the_threshold_reports_it(app: FastAPI) -> None:
     email = fresh_email()
 
-    reached = [auth.count_failure(email, "admin_sign_in", 10) for _ in range(11)]
+    reached = [auth.count_failure(email) for _ in range(12)]
 
-    assert reached == [False] * 9 + [True, False]
+    assert reached == [False] * 10 + [True, False]
 
 
 def test_unknown_admin_email_asks_for_a_challenge_the_same_way(
     app: FastAPI, log_lines: Callable[[], list[dict[str, Any]]]
 ) -> None:
     email = fresh_email()
-    for _ in range(admin_auth.ADMIN_FAILURES_BEFORE_CHALLENGE):
+    for _ in range(auth.FAILURES_BEFORE_CHALLENGE):
         assert admin_sign_in(new_client(app), email).status_code == 401
 
     blocked = admin_sign_in(new_client(app), email)
@@ -307,7 +307,7 @@ def test_a_refused_admin_challenge_keeps_out_even_the_right_password(
     app: FastAPI, an_admin: uuid.UUID, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     email = email_of(an_admin)
-    for _ in range(admin_auth.ADMIN_FAILURES_BEFORE_CHALLENGE):
+    for _ in range(auth.FAILURES_BEFORE_CHALLENGE):
         admin_sign_in(new_client(app), email, "wrong-password-123")
     calls: list[tuple[str | None, str | None, str]] = []
 
@@ -368,7 +368,7 @@ def test_business_sign_in_failures_ask_admin_sign_in_for_a_challenge(
     app: FastAPI, an_admin: uuid.UUID
 ) -> None:
     email = email_of(an_admin)
-    for _ in range(admin_auth.ADMIN_FAILURES_BEFORE_CHALLENGE):
+    for _ in range(auth.FAILURES_BEFORE_CHALLENGE):
         assert business_sign_in(new_client(app), email, "wrong-password-123").status_code == 401
 
     blocked = admin_sign_in(new_client(app), email)
@@ -453,19 +453,15 @@ def test_admin_sign_in_failures_count_on_business_sign_in_for_every_kind_of_emai
     app: FastAPI, every_kind: dict[str, str]
 ) -> None:
     for email in every_kind.values():
-        for _ in range(admin_auth.ADMIN_FAILURES_BEFORE_CHALLENGE):
+        for _ in range(auth.FAILURES_BEFORE_CHALLENGE):
             assert admin_sign_in(new_client(app), email, "wrong-password-123").status_code == 401
-    left = auth.FAILURES_BEFORE_CHALLENGE - admin_auth.ADMIN_FAILURES_BEFORE_CHALLENGE
 
     answers = {
-        kind: [
-            answer(business_sign_in(new_client(app), email, "wrong-password-123"))
-            for _ in range(left + 1)
-        ]
+        kind: answer(business_sign_in(new_client(app), email, "wrong-password-123"))
         for kind, email in every_kind.items()
     }
 
-    assert answers == dict.fromkeys(every_kind, [WRONG] * left + [CHALLENGE])
+    assert answers == dict.fromkeys(every_kind, CHALLENGE)
 
 
 # fence (ZB-18): a wrong password on business sign-in runs the same statements and one hash for
@@ -500,6 +496,106 @@ def test_a_wrong_business_password_does_the_same_work_for_every_kind_of_email(
 
     assert work["member"].count("hash") == 1
     assert work == dict.fromkeys(every_kind, work["member"])
+
+
+FAILURE_LINES = ("admin sign-in failures", "sign-in failures")
+
+
+def failure_lines(lines: list[dict[str, Any]]) -> list[tuple[str, str, str | None]]:
+    return [(x["level"], x["msg"], x.get("target")) for x in lines if x["msg"] in FAILURE_LINES]
+
+
+# fence (ZIF-249): wrong passwords for an admin's email on business sign-in, or on account sign-in,
+# which shares its count, warn once, at the threshold. Kills a warning on every failure past it, one
+# only on /api/session, and a line that names the email or an address.
+@pytest.mark.parametrize("route", ["/api/session", "/api/account/session"])
+def test_guesses_at_an_admins_password_on_business_sign_in_warn_once(
+    app: FastAPI, an_admin: uuid.UUID, log_lines: Callable[[], list[dict[str, Any]]], route: str
+) -> None:
+    email = email_of(an_admin)
+    body = {"email": email, "password": "wrong-password-123", "turnstile_token": "t"}
+    addresses = [fresh_address() for _ in range(auth.FAILURES_BEFORE_CHALLENGE + 2)]
+
+    def guess(address: str) -> None:
+        assert answer(new_client(app, address).post(route, json=body)) == WRONG
+
+    for address in addresses[: auth.FAILURES_BEFORE_CHALLENGE - 1]:
+        guess(address)
+    assert failure_lines(log_lines()) == []
+    # Past the threshold too: ZIF_TURNSTILE_DISABLED in tests, so the challenge passes.
+    for address in addresses[auth.FAILURES_BEFORE_CHALLENGE - 1 :]:
+        guess(address)
+
+    assert failure_lines(log_lines()) == [("WARNING", "admin sign-in failures", f"user:{an_admin}")]
+    [line] = [x for x in log_lines() if x["msg"] == "admin sign-in failures"]
+    assert not [private for private in (email, *addresses) if private in str(line)]
+
+
+# fence (ZIF-249): at the threshold every kind of email costs the same statements and one log line;
+# only the line's level and message, which no caller sees, tell an admin's. Kills a lookup or a line
+# for some kinds only, and an admin warning raised for a customer or for nobody.
+def test_reaching_the_threshold_does_the_same_work_for_every_kind_of_email(
+    app: FastAPI,
+    every_kind: dict[str, str],
+    an_admin: uuid.UUID,
+    people: People,
+    app_engine: Engine,
+    log_lines: Callable[[], list[dict[str, Any]]],
+) -> None:
+    statements: list[str] = []
+
+    def executed(conn: object, cursor: object, statement: str, *args: object) -> None:
+        statements.append(statement)
+
+    work: dict[str, list[str]] = {}
+    logged: dict[str, list[tuple[str, str, str | None]]] = {}
+    for kind, email in every_kind.items():
+        for _ in range(auth.FAILURES_BEFORE_CHALLENGE - 1):
+            response = business_sign_in(new_client(app), email, "wrong-password-123")
+            assert answer(response) == WRONG
+        before = len(log_lines())
+        statements.clear()
+        event.listen(app_engine, "before_cursor_execute", executed)
+        try:
+            response = business_sign_in(new_client(app), email, "wrong-password-123")
+        finally:
+            event.remove(app_engine, "before_cursor_execute", executed)
+        assert answer(response) == WRONG
+        work[kind] = list(statements)
+        logged[kind] = failure_lines(log_lines()[before:])
+
+    assert work == dict.fromkeys(every_kind, work["member"])
+    assert logged["admin"] == [("WARNING", "admin sign-in failures", f"user:{an_admin}")]
+    assert logged["admin_in_a_business"] == [
+        ("WARNING", "admin sign-in failures", f"user:{people.both}")
+    ]
+    assert logged["member"] == [("INFO", "sign-in failures", f"user:{people.only_a}")]
+    [(level, msg, target)] = logged["no_business"]
+    assert (level, msg) == ("INFO", "sign-in failures")
+    assert target is not None and target.startswith("user:")
+    assert logged["unknown"] == [("INFO", "sign-in failures", None)]
+
+
+# fence (ZIF-249): is_admin_account answers only a caller holding the account's stored hash, as
+# start_account_session does. Kills a lookup by user id alone (the app role could then sort any
+# member into admin or not), one that skips platform_admins, and a NULL answer.
+def test_is_admin_account_needs_the_stored_hash_and_an_admin(
+    app: FastAPI, people: People, app_engine: Engine, migrate_engine: Engine, an_admin: uuid.UUID
+) -> None:
+    admin_hash = stored_hash(migrate_engine, an_admin)
+    asked = [
+        (an_admin, admin_hash),
+        (an_admin, "not-the-hash"),
+        (an_admin, None),
+        (people.both, stored_hash(migrate_engine, people.both)),
+        (people.both, admin_hash),
+        (None, None),
+    ]
+    asks = text("SELECT is_admin_account(:user_id, :hash)")
+    with app_engine.connect() as conn:
+        answers = [conn.scalar(asks, {"user_id": u, "hash": h}) for u, h in asked]
+
+    assert answers == [True, False, False, False, False, False]
 
 
 # fence: 30 minutes idle ends a session, and use keeps it alive. Kills reusing auth.IDLE (7 days),

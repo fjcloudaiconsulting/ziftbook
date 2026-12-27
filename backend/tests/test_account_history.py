@@ -3,7 +3,9 @@ ruling 2, 2026-10-25). Never a guest booking made with their address, never a me
 never reachable with a business session; paginated with no cap."""
 
 import secrets
+import time
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -11,9 +13,9 @@ from typing import Any
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import Engine, text
+from sqlalchemy import Engine, event, text
 
-from app import auth
+from app import auth, platform_account
 from app.db import tenant_context
 from app.main import create_app
 from tests.conftest import (
@@ -636,3 +638,59 @@ def test_each_section_lists_only_the_session_persons_own_bookings(
     assert listed(theirs, "upcoming") == [at("11:00")]
     assert listed(mine, "past") == [instant(-2 * 24 * 60)]
     assert listed(theirs, "past") == [instant(-3 * 24 * 60)]
+
+
+# FENCE (ZIF-257). Wrong impl: no line for a walk over the threshold; one of the two queries left
+# untimed; a duration in seconds; an id, a cursor or the person's address on the line.
+@pytest.mark.parametrize(("query", "section"), [("HISTORY", None), ("HISTORY_SECTION", "past")])
+def test_a_walk_over_the_threshold_logs_its_duration(
+    app: FastAPI,
+    migrate_engine: Engine,
+    person: uuid.UUID,
+    log_lines: Callable[[], list[dict[str, Any]]],
+    monkeypatch: pytest.MonkeyPatch,
+    query: str,
+    section: str | None,
+) -> None:
+    client = account_client(app, migrate_engine, person)
+    slept = platform_account.HISTORY_SLOW_MS + 50
+    # The real walk, plus a sleep in the same statement.
+    walk = f"SELECT w.* FROM ({getattr(platform_account, query)}) w"
+    slow = text(f"{walk} WHERE (SELECT pg_sleep({slept / 1000})) IS NOT NULL")
+    monkeypatch.setattr(platform_account, query, slow)
+
+    response = history(client, **({"section": section} if section else {}))
+
+    assert response.status_code == 200, response.json()
+    [line] = [line for line in log_lines() if line["msg"] == "history walk slow"]
+    assert line["level"] == "WARNING"
+    assert slept <= line["duration_ms"] < slept + 5000
+    standard = {"ts", "level", "logger", "msg", "request_id", "trace_id", "span_id"}
+    assert set(line) == standard | {"duration_ms"}
+
+
+# FENCE (ZIF-257). Wrong impl: a line on every call; or a timer started before the connection is
+# checked out, so a pool that ran dry would read as a slow walk.
+def test_a_quick_walk_logs_nothing_however_long_its_connection_took(
+    app: FastAPI,
+    app_engine: Engine,
+    migrate_engine: Engine,
+    person: uuid.UUID,
+    log_lines: Callable[[], list[dict[str, Any]]],
+) -> None:
+    client = account_client(app, migrate_engine, person)
+    waits = []
+
+    def wait(*_: object) -> None:
+        waits.append(1)
+        time.sleep((platform_account.HISTORY_SLOW_MS + 50) / 1000)
+
+    event.listen(app_engine, "checkout", wait)
+    try:
+        response = history(client)
+    finally:
+        event.remove(app_engine, "checkout", wait)
+
+    assert response.status_code == 200, response.json()
+    assert waits
+    assert [line for line in log_lines() if line["msg"] == "history walk slow"] == []

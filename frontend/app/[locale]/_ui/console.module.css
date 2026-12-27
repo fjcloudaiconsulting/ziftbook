@@ -87,8 +87,12 @@
 .accountPopover a:hover, .accountPopover a:focus-visible { background: var(--surface); }
 .accountPopover a[aria-current="page"] { font-weight: 600; }
 
+/* Above the sidebar and content: padding only. Reusing .content here put flex:1 in the shell's
+ * column, where it grew and left an empty band under the banner (ZIF-305). */
+.bannerSlot { padding: 1.25rem 1rem 0; }
+
 /* Layout: sidebar + content on desktop, content only on phone */
-.body { display: flex; flex: 1; }
+.shellBody { display: flex; flex: 1; }
 .sidebar {
   display: none;
   flex-direction: column;
@@ -128,6 +132,7 @@
 .col { display: flex; flex-direction: column; gap: 1.25rem; }
 
 @media (min-width: 56rem) {
+  .bannerSlot { padding: 1.75rem 2rem 0; }
   .sidebar { display: flex; }
   .content { padding: 1.75rem 2rem 3rem; }
   /* A sticky savebar can't travel past its own containing block, so trailing padding here would

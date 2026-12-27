@@ -692,7 +692,15 @@ def account_cookie_cleared(response: Response) -> bool:
 # to a reset, a member-less person's console sign-in and the 403 account_unavailable left it live,
 # with its cookie, on a shared browser.
 @pytest.mark.parametrize(
-    "path", ["admin console", "admin account", "stale console", "stale account", "no business"]
+    "path",
+    [
+        "admin console",
+        "admin account",
+        "admin no business",
+        "stale console",
+        "stale account",
+        "no business",
+    ],
 )
 def test_every_sign_in_past_the_password_ends_the_previous_persons_account_session(
     app: FastAPI,
@@ -704,19 +712,25 @@ def test_every_sign_in_past_the_password_ends_the_previous_persons_account_sessi
 ) -> None:
     previous = add_user(migrate_engine, name="Previous Person")
     client, old = holding_account_of(app, migrate_engine, previous)
+    admin = people.both
     try:
         email = email_of(people.both)
         expected = {
             "admin console": 200,
             "admin account": 403,
+            "admin no business": 403,
             "stale console": 401,
             "stale account": 401,
             "no business": 403,
         }[path]
+        if path == "admin no business":
+            admin = add_user(migrate_engine)
+            email = email_of(admin)
+            add_password(migrate_engine, admin, PASSWORD)
         if path.startswith("admin"):
             with migrate_engine.begin() as conn:
                 conn.execute(
-                    text("INSERT INTO platform_admins (user_id) VALUES (:u)"), {"u": people.both}
+                    text("INSERT INTO platform_admins (user_id) VALUES (:u)"), {"u": admin}
                 )
         if path.startswith("stale"):
             reset, _ = reset_racing(app_engine, migrate_engine, email)
@@ -738,11 +752,13 @@ def test_every_sign_in_past_the_password_ends_the_previous_persons_account_sessi
         response = sign_in(client, email)
 
         assert response.status_code == expected, response.json()
+        if path == "admin no business":
+            assert response.json() == {"code": "use_admin_sign_in"}
         assert not live_account_session(migrate_engine, old)
         assert account_cookie_cleared(response)
     finally:
         with migrate_engine.begin() as conn:
-            conn.execute(text("DELETE FROM platform_admins WHERE user_id = :u"), {"u": people.both})
+            conn.execute(text("DELETE FROM platform_admins WHERE user_id = :u"), {"u": admin})
 
 
 # Decided: a wrong password ends nothing. The attempt established no one, the browser still holds

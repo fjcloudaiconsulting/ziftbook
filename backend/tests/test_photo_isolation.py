@@ -277,7 +277,6 @@ def test_a_child_that_exits_before_the_kill_keeps_its_outcome(
 def test_a_child_not_reaped_in_time_is_kept_and_reaped_later(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    monkeypatch.setattr(photos, "DECODE_TIMEOUT", 0.5)
     spawned: list[subprocess.Popen[bytes]] = []
     real_spawn, real_reap = photos._spawn, photos._reap
     calls = 0
@@ -295,12 +294,17 @@ def test_a_child_not_reaped_in_time_is_kept_and_reaped_later(
     monkeypatch.setattr(photos, "_reap", slow_reap)
     monkeypatch.setattr(photos, "_UNREAPED", [])
     with caplog.at_level(logging.ERROR, logger="app.photos"):
-        refused(probe("probe-sleep"))
+        # Only the probe that must time out gets the short timeout: the real decode below needs the
+        # normal one, or a busy node kills it before it finishes (ZIF-313).
+        with monkeypatch.context() as short:
+            short.setattr(photos, "DECODE_TIMEOUT", 0.5)
+            refused(probe("probe-sleep"))
     assert "photo decoder not reaped" in [r.getMessage() for r in caplog.records]
     first = spawned[0]
     assert photos._UNREAPED == [first]
     assert first.stdout is not None and first.stdout.closed
-    time.sleep(0.2)  # killed: it exits
+    # Killed: wait until it has exited, leaving it unreaped for the real decode below to reap.
+    os.waitid(os.P_PID, first.pid, os.WEXITED | os.WNOWAIT)
     assert decode(PNG, photos.CHILD).width == 20
     assert photos._UNREAPED == [] and first.returncode == -signal.SIGKILL
 

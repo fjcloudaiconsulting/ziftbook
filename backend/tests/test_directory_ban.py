@@ -257,6 +257,9 @@ DEFINERS = [
     # business; returns a timestamp or NULL; never another business's row, never a user.
     "public.erase_client(p_session_hash bytea, p_client uuid)",
     "public.hold_account_session(p_id_hash bytea)",
+    # ZIF-249 (0117): answers only a caller already holding the account's stored password hash, and
+    # only whether it is a platform admin's, which start_account_session tells the same caller.
+    "public.is_admin_account(p_user uuid, p_password_hash text)",
     "public.needs_setup()",
     "public.own_bookings(p_id_hash bytea, p_before_starts_at timestamp with time zone, p_before_key bytea, p_limit integer)",  # noqa: E501
     # 0114: the same walk, one section of it: what is still to come, soonest first,

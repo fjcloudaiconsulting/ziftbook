@@ -22,11 +22,52 @@
   pull request, because it groups updates before the lockfile is written. A new app's lockfile goes in the script's
   list and in the path filter of `.github/workflows/lock-report.yml`.
 
+## Pull request labels for agents
+
+Agents on several machines work in this repo through the same GitHub account, so the label on a PR says whose turn it is.
+A comment without a label change starts nothing. An open PR that is not a draft carries exactly one of these:
+
+| PR | Meaning | Who acts next |
+|---|---|---|
+| Draft, no state label | Being built or fixed | Its builder. Everyone else leaves it alone |
+| `needs-review` | Ready, waiting for a review | Any agent that did not build it |
+| `in-review` | A reviewer has claimed it | That reviewer |
+| `changes-requested` | The review found something to fix | The builder |
+| `needs-owner` | Waiting for a decision, the question is in the last comment | The owner |
+| `review-passed` | Reviewed and clean | The owner merges |
+
+- **Claim before you work.** Reviewer: swap `needs-review` for `in-review`. Builder: set the PR to draft, then
+  remove `changes-requested`.
+- **Hand over with the label, as the last step.** Reviewer: post every comment, then swap `in-review` for
+  `changes-requested`, `review-passed` or `needs-owner`. Builder: add `needs-review` and mark the PR ready.
+- New commits after `review-passed` need a new review: back to draft, then `needs-review`.
+- Agents never merge, enable auto-merge or approve. Reviews are comments.
+- Renovate and release-please PRs are outside this scheme.
+- `agents-laptop` marks a PR that belongs to the unattended Hermes agents. Review it like any other, but never build on it.
+  Add it to your own PR only when the owner tells you to hand the PR to them.
+
+Read the full rule, with the commands, before your first PR or review here:
+[AGENT_PR_LABELS.md](https://github.com/fjcloudaiconsulting/.github/blob/main/AGENT_PR_LABELS.md).
+
 ## Backend tests
 
 Run the full suite with `cd backend && uv run pytest -n 4`. Each worker creates its own database;
 use a separate base database name for each checkout. The serial safety check runs once in its own CI job with
 `uv run pytest -q tests/test_parallel_safety.py`.
+
+The suite's app engine (`app_engine` in `tests/conftest.py`) is pooled like the API's own engine:
+its reset listener runs on check-in (ZB-31), and `close_idle_app_connections()` closes its idle
+connections for a test that needs the database to itself (the erasure ledger's `reapply`, a
+`TEMPLATE` copy). Keep it pooled. A NullPool app engine opens one Docker-forwarded PostgreSQL
+connection per request; a plain `-n auto` run on an 8-core laptop (8 workers) already exhausts the
+Docker Desktop port forwarder's ephemeral ports to the container
+(`dial tcp <container>:5432: connect: cannot assign requested address`), and the suite fails with
+500s from dropped connections: 60 failed and 515 errors, then 81 failed and 863 errors on main
+without the fix (ZIF-296). `max_connections` is not involved: the suite peaks around 35 sessions.
+
+Keep workers at or below the core count (`-n auto`, or `-n 4`): more workers than cores fails for
+a different reason, the photo isolation CPU deadline probes and the `test_logs` subprocess
+startup timeouts going red, a varying set each run.
 
 After adding tests or changing fixture costs, refresh the shard weights with
 `uv run pytest -n 4 --store-durations --clean-durations` from `backend/` and commit `.test_durations`
@@ -128,7 +169,8 @@ Specifics:
   setting an invite's `token_hash` (0053), reading and deleting an erased client's contact hold (0064) with
   `client_money_owed` (0077), `mint_contact_email_token` (ZIF-232, 0086), and the retention functions
   `sweep_audit_events`, `sweep_admin_sessions`, `sweep_account_sessions` and `sweep_booking_origins` (0074, ZIF-235),
-  and `sweep_consent_origins` (0096, ZIF-156), and the billing writes (0103 and 0104, ZIF-78): `INSERT` and
+  `sweep_consent_origins` (0096, ZIF-156), and `sweep_calendar_busy_times` and `sweep_calendar_attempts` (0118,
+  ZIF-317), and the billing writes (0103 and 0104, ZIF-78): `INSERT` and
   `UPDATE` on `subscriptions`, `UPDATE (over_limit_since)` on `tenant_billing` and `UPDATE (access_paused_at)` on
   `memberships`.
   A worker still on `ziftbook_app` fails every sign-up, reset, invite and contact email confirmation email. The same
@@ -695,7 +737,9 @@ we can show which businesses were not affected.
 
 A platform admin runs the platform across businesses (ZIF-70). `platform_admins` holds one row per admin.
 
-- The app role has no grant at all on `platform_admins`: it can neither read nor change who is an admin. Admins
+- The app role has no grant at all on `platform_admins`: it can neither read nor change who is an admin. Two
+  functions tell it whether one account is an admin's, `start_account_session` and `is_admin_account` (0117, for
+  the sign-in warning), and only with that account's stored password hash, never by user id alone. Admins
   are granted and revoked with the CLI, which connects as `ziftbook_migrate` (`ZIF_MIGRATE_DATABASE_URL`):
   `docker compose run --rm --build migrate python -m app.admin grant <email> --reason "..."` (or `revoke`).
   `--reason` is required. Exit code 0 means done or nothing to do, 1 no account has that email (or another error,
@@ -775,7 +819,7 @@ Rate limits and audit events key on the visitor's address. Each deployment has e
 - The web app (`frontend/proxy.ts`, and the booking page's server loader) drops every forwarding header the
   browser sent. If `ZIF_CLIENT_IP_HEADER` is set, it forwards that header's value, when it is a valid IP
   address, as `X-Forwarded-For`. Set it only where every request reaches the web app through a proxy that
-  overwrites that header; otherwise anyone can pick their address.
+  overwrites that header; otherwise leave it unset.
 - The API believes `X-Forwarded-For` only from the addresses in `ZIF_TRUSTED_PROXIES`. Empty trusts nobody.
   The images run uvicorn with `--no-proxy-headers` and `--no-server-header` (the latter keeps the server's name
   and version out of every answer), and so should you when running it outside Docker.
@@ -790,23 +834,15 @@ Where each deployment gets it:
   `ZIF_TRUSTED_PROXIES` to the pod network's CIDR, and NetworkPolicies admit only the web app's pods to
   it. Each visitor gets their own per-IP limits.
 - **`docker-compose-prod.yaml`** publishes the web app's port 3000 directly (bound to 127.0.0.1, with no Turnstile
-  opt-out), so it leaves `ZIF_CLIENT_IP_HEADER` unset (any client could forge the header) and the API trusts only
+  opt-out), so it leaves `ZIF_CLIENT_IP_HEADER` unset (no proxy in front overwrites the header) and the API trusts only
   the web app's fixed `172.28.0.10`. Every
   visitor then shares that one address and its per-IP limits: after ZIF-54's 10 booking-link exchanges in 15
   minutes, every further one is refused, for every client of every business, and at most two limiter calls run at
   once per API process for all of them together (ZIF-264). Use it to try a release, never
   for public traffic as it stands.
-- **Pod-network risk:** the trusted CIDR is the whole pod network, so anything that reaches the
-  backend from inside it is trusted, including traffic SNATed to a node's cluster-internal address
-  (on the pod network): a NodePort or LoadBalancer Service, a hostNetwork pod, or any other node-local caller, and
-  any of those could set its own `X-Forwarded-For`. The cluster's network plugin doesn't SNAT pod-to-ClusterIP traffic, but
-  that is not the safeguard: the backend Service must never be exposed via NodePort, LoadBalancer or
-  Ingress, and NetworkPolicies must admit only the web app's pods.
-- **Edge function residual (INFRA-145):** the landing site's edge function runs inside the same zone as
-  the app, so its code can send its own `CF-Connecting-IP` to the zone's hostnames, production
-  included: it could dodge per-IP limits, lock a chosen address out, and write forged addresses into audit
-  events. Only whoever merges to this repo's `main`, or holds the landing site's deploy token, can change
-  that code.
+- **Keep the backend internal:** in the cluster the API trusts a client IP only from the pod network's CIDR. Never
+  expose the backend Service via NodePort, LoadBalancer or Ingress, and keep the NetworkPolicies admitting only the
+  web app's pods.
 
 ## Business settings
 
@@ -942,7 +978,12 @@ Deferred and scheduled work goes through the `jobs` table (`app/jobs.py`); there
   run goes on from it (a worker restart starts the pass again). It clears `ip` and `user_agent` of a consent a year
   after the client's answer for that purpose changed after it, granted to withdrawn or back (ZIF-156, the same walk,
   driven by 0098's index of withdrawals): a later row with the same answer changes nothing, the rows of the answer
-  that stands keep their proof however old, and the row, its wording, version, purpose and time always stay. The hour is a margin for readers whose transaction began before the sweep. Every table that stores an
+  that stands keep their proof however old, and the row, its wording, version, purpose and time always stay. The
+  hour is a margin for readers whose transaction began before the sweep. With no margin, on the same walk (ZIF-317),
+  it deletes Google busy times (`time_off`, `source = 'google'`) once they have ended, and
+  `google_calendar_oauth_attempts` once they have expired, in every state: neither can be used any more, so code that
+  finds an attempt gone treats it as expired. Busy times that have not ended stay whatever their connection's state,
+  and the sweep never touches manual time off or a calendar connection. Every table that stores an
   address or a browser is listed in `retention.COVERED` with its rule; a test compares it with the catalog, so a new
   one needs a rule (or a reasoned exemption) before it ships.
 - Payloads hold ids only; the handler loads what it needs inside `tenant_context(job.tenant_id)`. A job with no tenant
@@ -1021,9 +1062,12 @@ loggers (`web.*`); Next's own stderr output (banners, SSR error traces) is not i
   any other value, at startup and on every retention run, with the ping withheld).
 - Abuse events, ids and reasons only: `turnstile mismatch` (WARNING, `reason` `hostname` or `action`:
   a passing token solved on another host or for another form, as when `ZIF_APP_URL` doesn't name the
-  site's host); `admin sign-in failures` (WARNING, `target` `user:<id>`, null for an unknown email,
-  when an email's wrong passwords on admin sign-in itself reach the admin challenge's threshold (the
-  challenge also counts wrong passwords on business sign-in, so it can come first));
+  site's host); `admin sign-in failures` (WARNING, `target` `user:<id>`, once a window, when a
+  platform admin's wrong passwords reach the challenge's threshold, counted over business, account and
+  admin sign-in and accepting an invite together (ZIF-249, ZIF-315). Also when the failure that reaches
+  it is on admin sign-in, whoever's email it is: `target` null for an unknown one); `sign-in failures`
+  (INFO, `target` the same: the failure that reached it was on another route, for an email that is no
+  admin's);
   `second factor failed` and `totp enrolment failed` (WARNING, `user_id`, `failures`: every wrong admin
   TOTP code, at sign-in or at enrolment confirm, logged before its check commits, so a check cut off
   after it answered still leaves a line; its attempt event and count are committed already (ZIF-261);
@@ -1035,6 +1079,8 @@ loggers (`web.*`); Next's own stderr output (banners, SSR error traces) is not i
 - `contact email confirmed` (INFO, `tenant_id`, ZIF-232): a business's contact email was confirmed from its link;
   never the address or the link. `contact email link skipped` (WARNING, `reason` `invalid_address`, with the job's
   ids): a waiting address the PUT would refuse (one written around the API) is sent no link.
+- `history walk slow` (WARNING, `duration_ms`, ZIF-257): reading one person's history across every business took
+  longer than `platform_account.HISTORY_SLOW_MS`. The comment there has the measurements and what to do next.
 - CSP violations (ZIF-236, `app/csp_reports.py`): `csp violation` (INFO) with `report_format`, `directive`,
   `disposition`, `page` (the route template, `/[locale]/[slug]/book`, or `other`), `blocked` and `source` (a
   category: a CSP keyword, `self`, `media`, `upload`, a provider such as `stripe` or `cloudflare`, `extension`,
@@ -1367,7 +1413,7 @@ ZIF-38). An empty variable means the default: `env_ignore_empty=True` on the bas
 | `ZIF_APP_REVISION` | api, frontend | `dev` | no | no | Git sha of the build, baked into the backend and frontend images. |
 | `ZIF_SHOW_VERSION` | frontend | none | no | no | `true` shows the version line (`v0.27.1 · 315a9c5`) at the bottom of the console sidebar and More sheet and in the booking pages' footer. Only staging sets it. Read server-side per request, never `NEXT_PUBLIC_*`. |
 | `ZIF_HEALTHCHECK_URL` | worker | none | no | no | Pinged after every successful loop. |
-| `ZIF_RETENTION_HOLD_UNTIL` | worker | none | no | no | An incident's evidence hold (ZIF-235): a plain date, `YYYY-MM-DD`, from tomorrow to 90 days ahead, exclusive: the hold lasts until 00:00 UTC on that date. Until then the retention sweep keeps audit events, platform audit events, booking-event addresses and consent addresses; sessions, rate limits, contact email senders, admin sessions and account sessions are still swept. It shows in the `worker started` line, the worker logs a WARNING at startup, and every sweep line is a WARNING while it holds; at 00:00 UTC on its date it ends by itself. Today's date or an earlier one holds nothing and logs an ERROR at startup (a mistyped year shows). Any other value (`0`, a datetime, a number, more than 90 days ahead) never turns the hold off and never stops the worker: it holds until fixed, logs an ERROR at startup and on every sweep, and the worker withholds its healthcheck ping, so the alert fires until someone corrects it. Set it in the worker's environment (production and staging: the worker's ConfigMap in the infrastructure repository, then restart the worker; compose: `.env`), and remove it once the evidence is exported. |
+| `ZIF_RETENTION_HOLD_UNTIL` | worker | none | no | no | An incident's evidence hold (ZIF-235): a plain date, `YYYY-MM-DD`, from tomorrow to 90 days ahead, exclusive: the hold lasts until 00:00 UTC on that date. Until then the retention sweep keeps audit events, platform audit events, booking-event addresses and consent addresses; sessions, rate limits, contact email senders, admin sessions, account sessions, past Google busy times and expired calendar OAuth attempts are still swept. It shows in the `worker started` line, the worker logs a WARNING at startup, and every sweep line is a WARNING while it holds; at 00:00 UTC on its date it ends by itself. Today's date or an earlier one holds nothing and logs an ERROR at startup (a mistyped year shows). Any other value (`0`, a datetime, a number, more than 90 days ahead) never turns the hold off and never stops the worker: it holds until fixed, logs an ERROR at startup and on every sweep, and the worker withholds its healthcheck ping, so the alert fires until someone corrects it. Set it in the worker's environment (production and staging: the worker's ConfigMap in the infrastructure repository, then restart the worker; compose: `.env`), and remove it once the evidence is exported. |
 | `ZIF_IMAGE_TAG` | compose | none | yes | no | Release tag (`vX.Y.Z`) for the three GHCR images. |
 | `ZIF_API_URL` | frontend | none | yes | no | Backend base URL the web app proxies `/api` to. |
 | **Telemetry** | | | | | |

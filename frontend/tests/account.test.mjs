@@ -154,6 +154,24 @@ describe("sign-in outcome", () => {
     assert.equal(signInOutcome(403, "place_paused", false), "paused");
   });
 
+  // ZIF-251 fence. Kills: a platform admin with no business worded as a removed member, and the reverse; a link that
+  // leads anywhere but the admin sign-in; a locale without the message or its link.
+  test("a platform admin with no business is told to use the admin sign-in", () => {
+    assert.equal(signInOutcome(403, "use_admin_sign_in", false), "use_admin");
+    assert.notEqual(signInOutcome(403, "no_tenant", false), "use_admin");
+
+    const form = readFileSync(new URL("../app/[locale]/sign-in/sign-in-form.tsx", import.meta.url), "utf8");
+    const branch = /\} else if \(meaning === "use_admin"\) \{([\s\S]*?)\n {4}\}/.exec(form);
+    assert.ok(branch, "a use_admin branch");
+    assert.match(branch[1], /t\.rich\("useAdmin", \{ admin: \(chunks\) => <Link href="\/admin\/sign-in">\{chunks\}<\/Link> \}\)/);
+    assert.ok(branch.index < form.indexOf("outcome.status === 403"), "before any other 403");
+    for (const locale of ["en", "nl", "pt"]) {
+      const { useAdmin } = JSON.parse(readFileSync(new URL(`../messages/${locale}.json`, import.meta.url))).SignIn;
+      assert.match(useAdmin, /<admin>.+<\/admin>/, locale);
+      assert.doesNotMatch(useAdmin, /—/, locale);
+    }
+  });
+
   test("the other answers keep their meaning", () => {
     assert.equal(signInOutcome(200, undefined, true), "ok");
     assert.equal(signInOutcome(401, undefined, true), "invalid");
