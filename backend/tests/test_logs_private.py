@@ -49,6 +49,7 @@ from tests.conftest import (
     People,
     add_password,
     add_user,
+    close_idle_app_connections,
     email_of,
     fresh_email,
     jobs_as_the_worker,
@@ -596,6 +597,7 @@ def test_no_personal_data_ever_reaches_a_log(
         lost = ledger.Entry(people.a, restored_id, datetime.now(ZoneInfo("UTC")))
         storage.ledger_write(lost.key, lost.body())
         since = (lost.erased_at - timedelta(hours=1)).isoformat()
+        close_idle_app_connections()  # reapply refuses while an app session is connected
         assert ledger.main(["reapply", "--since", since, "--reason", "restore drill"]) == 0
         assert ledger.main(["backfill", "--since", since]) == 0
         run_jobs_once()
