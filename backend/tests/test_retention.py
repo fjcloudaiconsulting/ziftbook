@@ -38,11 +38,14 @@ Lines = Callable[[], list[dict[str, Any]]]
 
 @pytest.fixture(autouse=True)
 def _walk_from_the_start() -> Iterator[None]:
-    """The origin walks keep their place across runs (module state): each test starts a new pass,
-    and leaves none behind."""
-    retention.WALK.start = retention.CONSENT_WALK.start = None
+    """The walks keep their place across runs (module state): each test starts a new pass, and
+    leaves none behind."""
+    walks = [walk for walk in vars(retention).values() if isinstance(walk, retention._Walk)]
+    for walk in walks:
+        walk.start = None
     yield
-    retention.WALK.start = retention.CONSENT_WALK.start = None
+    for walk in walks:
+        walk.start = None
 
 
 @pytest.fixture
@@ -252,6 +255,8 @@ COUNTS = {
     "platform_events",
     "booking_origins",
     "consent_origins",
+    "calendar_busy_times",
+    "calendar_attempts",
     "batches",
 }
 
@@ -510,27 +515,9 @@ def test_a_past_hold_keeps_nothing(
     assert consent_rows(superuser, [replaced])[replaced].ip is None
 
 
-# Build review (correctness #1) FENCE. Wrong impl: a walk that starts at the first business on every
-# run. A run that cannot finish the pass (budget, MAX_BATCHES, a backlog elsewhere) would throw its
-# place away, and the businesses past what one run reaches (the newest: ids are uuidv7) would keep
-# their booking addresses forever. The reviewer's probe: 200 businesses sorting first, one batch
-# per run; the target business must be reached within the runs a full pass needs. ZIF-156: the
-# consent walk, a copy of the booking one, as well.
-@pytest.mark.parametrize("walk", ["booking", "consent"])
-def test_the_origin_walk_resumes_where_the_last_run_stopped(
-    people: People,
-    superuser: Engine,
-    migrate_engine: Engine,
-    monkeypatch: pytest.MonkeyPatch,
-    walk: str,
-) -> None:
-    if walk == "booking":
-        booking_id = seed_booking(superuser, people.a, people.both, "18 months 2 hours")
-        event_id = seed_event(superuser, people.a, booking_id, "18 months 2 hours")
-        rows = event_rows
-    else:
-        event_id = replaced_consent(people, superuser)
-        rows = consent_rows
+@pytest.fixture
+def businesses_ahead(migrate_engine: Engine) -> Iterator[int]:
+    """200 businesses that sort before every other one; how many there are then in all."""
     with migrate_engine.begin() as conn:
         ahead = conn.scalars(
             text("""
@@ -541,17 +528,39 @@ def test_the_origin_walk_resumes_where_the_last_run_stopped(
             """)
         ).all()
         businesses = conn.scalar(text("SELECT count(*) FROM tenants"))
+    yield int(businesses or 0)
+    with migrate_engine.begin() as conn:
+        conn.execute(text("DELETE FROM tenants WHERE id = ANY(:i)"), {"i": list(ahead)})
+
+
+# Build review (correctness #1) FENCE. Wrong impl: a walk that starts at the first business on every
+# run. A run that cannot finish the pass (budget, MAX_BATCHES, a backlog elsewhere) would throw its
+# place away, and the businesses past what one run reaches (the newest: ids are uuidv7) would keep
+# their booking addresses forever. The reviewer's probe: 200 businesses sorting first, one batch
+# per run; the target business must be reached within the runs a full pass needs. ZIF-156: the
+# consent walk, a copy of the booking one, as well.
+@pytest.mark.parametrize("walk", ["booking", "consent"])
+def test_the_origin_walk_resumes_where_the_last_run_stopped(
+    people: People,
+    superuser: Engine,
+    businesses_ahead: int,
+    monkeypatch: pytest.MonkeyPatch,
+    walk: str,
+) -> None:
+    if walk == "booking":
+        booking_id = seed_booking(superuser, people.a, people.both, "18 months 2 hours")
+        event_id = seed_event(superuser, people.a, booking_id, "18 months 2 hours")
+        rows = event_rows
+    else:
+        event_id = replaced_consent(people, superuser)
+        rows = consent_rows
     monkeypatch.setattr(retention, "MAX_BATCHES", 1)
-    try:
-        with jobs_as_the_worker():
-            for _ in range(-(-businesses // 200) + 1):
-                retention.sweep()
-                if rows(superuser, [event_id])[event_id].ip is None:
-                    break
-        assert rows(superuser, [event_id])[event_id].ip is None
-    finally:
-        with migrate_engine.begin() as conn:
-            conn.execute(text("DELETE FROM tenants WHERE id = ANY(:i)"), {"i": list(ahead)})
+    with jobs_as_the_worker():
+        for _ in range(-(-businesses_ahead // 200) + 1):
+            retention.sweep()
+            if rows(superuser, [event_id])[event_id].ip is None:
+                break
+    assert rows(superuser, [event_id])[event_id].ip is None
 
 
 # Build review (security #3) FENCE. Wrong impl: a busy run logged at INFO. Production runs one
