@@ -14,7 +14,7 @@ networks:
 
 services:
   postgres:
-    image: mirror.gcr.io/library/postgres:18@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
+    image: mirror.gcr.io/library/postgres:18@sha256:6ffe8a1f493d046f17c6ba72238347d9b9c63bf90d1dd385ecee394942eaf8bc
     environment:
       POSTGRES_USER: ziftbook
       POSTGRES_PASSWORD: ziftbook
@@ -32,7 +32,7 @@ services:
 
   # Creates the database roles (backend/migrations/bootstrap.sql) on every start; idempotent.
   db-init:
-    image: mirror.gcr.io/library/postgres:18@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
+    image: mirror.gcr.io/library/postgres:18@sha256:6ffe8a1f493d046f17c6ba72238347d9b9c63bf90d1dd385ecee394942eaf8bc
     depends_on:
       postgres:
         condition: service_healthy
@@ -224,7 +224,7 @@ services:
   # identity (the keys in the backend's environment) and no anonymous access; the bucket
   # policy below opens the media bucket for reading.
   seaweedfs:
-    image: mirror.gcr.io/chrislusf/seaweedfs:4.58@sha256:f26673b1a6c7545d8b68f70513ebe07b71d2c5d1173357039e5b679bcb5ea168
+    image: mirror.gcr.io/chrislusf/seaweedfs:4.59@sha256:99e4fa17c0e5e449e75faa67957a6216b4c342f9c5ab868474c25d5f028c3aef
     command: ["server", "-s3", "-s3.config=/etc/seaweedfs/s3.json", "-dir=/data"]
     ports:
       - "127.0.0.1:8333:8333"
@@ -242,7 +242,7 @@ services:
   # Creates the two buckets, the media bucket's public-read policy and the uploads bucket's CORS
   # (the browser PUTs from the web app's origin) on every start; idempotent.
   seaweedfs-init:
-    image: mirror.gcr.io/amazon/aws-cli:2.44.5@sha256:ac9e777bb646806860458cb4f10d89301e3208f3c0e8d44dc20fc47af12d0835
+    image: mirror.gcr.io/amazon/aws-cli:2.44.11@sha256:6162148aefc9176c2c8612bd0f6380fbf2ca50b8fe8d0c787a3ff63be155e83a
     depends_on:
       seaweedfs:
         condition: service_healthy
