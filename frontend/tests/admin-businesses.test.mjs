@@ -4,8 +4,28 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { describe, test } from "node:test";
 
-import { needsSignIn, pageCount, settingText, shortDate, writeStep } from "../lib/admin.ts";
+import { labelFor, needsSignIn, pageCount, settingText, shortDate, writeStep } from "../lib/admin.ts";
 import { dateLocale } from "../lib/console.ts";
+
+// Every setting key the API sends (backend/app/business_settings.py BusinessSettings) and every audit
+// action the admin event list can carry (backend/app/auth.py Action), as of ZIF-322.
+const SETTING_KEYS = [
+  "timezone", "auto_confirm", "language", "workers_edit_own_hours", "workers_answer_requests", "buffer_pct",
+  "slot_step_minutes", "min_notice_minutes", "booking_horizon_days", "max_pending_per_email", "pending_ttl_hours",
+  "cancellation_policy_text", "free_cancellation_hours", "reschedule_cutoff_hours", "max_reschedules", "published",
+  "payment_check", "contact_email",
+];
+const ACTIONS = [
+  "setting_changed", "sign_in_succeeded", "sign_in_failed", "signed_out", "signed_out_everywhere",
+  "password_reset_completed", "business_created", "service_created", "service_changed", "service_workers_changed",
+  "member_role_changed", "member_removed", "member_display_name_changed", "member_keeps_access_changed",
+  "user_name_set", "working_hours_changed", "opening_hours_changed", "time_off_created", "time_off_changed",
+  "time_off_deleted", "member_invited", "invite_revoked", "invite_accepted", "client_created", "client_changed",
+  "consent_recorded", "booking_confirmed", "booking_declined", "booking_cancelled_by_merchant",
+  "booking_completed", "booking_no_show_recorded", "booking_created", "booking_rescheduled",
+  "payment_account_created", "account_created", "account_signed_in", "account_signed_out",
+  "account_details_changed", "contact_email_requested", "contact_email_request_cancelled",
+];
 
 const read = (path) => readFileSync(new URL(`../app/[locale]/admin/${path}`, import.meta.url), "utf8");
 const list = read("businesses/businesses.tsx");
@@ -96,6 +116,49 @@ describe("copy", () => {
       assert.ok(!/—/.test(JSON.stringify([NEW_KEYS.map((key) => Admin[key]), SignIn.suspended])), `${locale}: no em dash`);
       for (const group of ["stripe.none", "stripe.onboarding", "stripe.ready", "role.owner", "role.worker"]) {
         assert.ok(group.split(".").reduce((node, part) => node?.[part], Admin), `${locale}: Admin.${group}`);
+      }
+    });
+  }
+});
+
+describe("settings and audit events with friendly labels", () => {
+  const catalog = (locale) => JSON.parse(readFileSync(new URL(`../messages/${locale}.json`, import.meta.url), "utf8")).Admin;
+
+  // ZIF-322 fence F1. Kills: a lookup returning the raw key itself (no fallback left), a prototype lookup
+  // without an own check (constructor -> a function rendered as a label), and a blank label shown as "".
+  test("a known key shows the catalog label, an unknown key falls back to undefined", () => {
+    const labels = catalog("en").settingLabels;
+    assert.equal(labelFor(labels, "buffer_pct"), "Break after each appointment");
+    assert.equal(labelFor(labels, "a_key_added_next_month"), undefined);
+    assert.equal(labelFor({}, "constructor"), undefined);
+    assert.equal(labelFor({ blank: "" }, "blank"), undefined);
+    assert.equal(labelFor(catalog("en").actionLabels, "client_created"), "Client added");
+    assert.equal(labelFor(catalog("en").actionLabels, "a_new_action"), undefined);
+  });
+
+  // ZIF-322 fence F2. Kills: the screens keeping the raw key as the only title (labels never shown), a
+  // missing ?? fallback (unknown key renders nothing), or mono kept on a known label.
+  test("the detail shows the label when known and the raw name in monospace when not", () => {
+    assert.match(detail, /const settingLabels = useMessages\(\)\.Admin\.settingLabels;/);
+    assert.match(detail, /const actionLabels = useMessages\(\)\.Admin\.actionLabels;/);
+    assert.match(detail, /const label = labelFor\(settingLabels, key\);/);
+    assert.match(detail, /<dt className=\{label \? undefined : admin\.mono\}>\{label \?\? key\}<\/dt>/);
+    assert.match(detail, /const label = labelFor\(actionLabels, event\.action\);/);
+    assert.match(detail, /<span className=\{label \? styles\.rowTitle : `\$\{styles\.rowTitle\} \$\{admin\.mono\}`\}>\{label \?\? event\.action\}<\/span>/);
+  });
+
+  // ZIF-322 fence F3. Kills: a setting key or audit action missing a label in one locale (check-catalogs
+  // compares the locales with each other, never with the code), and an em dash in the copy.
+  for (const locale of ["en", "nl", "pt"]) {
+    test(`every setting key and audit action has a non-empty label in ${locale}`, () => {
+      const { settingLabels, actionLabels } = catalog(locale);
+      for (const key of SETTING_KEYS) {
+        const label = labelFor(settingLabels, key);
+        assert.ok(label && !/—/.test(label), `${locale}: settingLabels.${key}`);
+      }
+      for (const action of ACTIONS) {
+        const label = labelFor(actionLabels, action);
+        assert.ok(label && !/—/.test(label), `${locale}: actionLabels.${action}`);
       }
     });
   }
