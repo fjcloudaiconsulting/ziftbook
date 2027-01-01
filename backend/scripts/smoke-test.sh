@@ -19,13 +19,15 @@ BASE_URL="${BASE_URL%/}"
 failed=0
 
 check() { # <path>: expects 200
-  local body status
-  body="$(mktemp)"
-  status="$(curl --silent --show-error --max-time 15 --connect-timeout 5 -o "$body" -w '%{http_code}' \
-    "$BASE_URL$1")" || status=000
+  local out status body=""
+  if out="$(curl --silent --show-error --max-time 15 --connect-timeout 5 -w '\n%{http_code}' "$BASE_URL$1")"; then
+    status="${out##*$'\n'}"
+    body="${out%$'\n'*}"
+  else
+    status=000
+  fi
   if [[ "$status" == 200 ]]; then echo "ok   GET $1 (200)"
-  else echo "FAIL GET $1: expected 200, got $status; body: $(head -c 200 "$body" | tr -d '\n')"; failed=1; fi
-  rm -f "$body"
+  else body="${body//$'\n'/}"; echo "FAIL GET $1: expected 200, got $status; body: ${body:0:200}"; failed=1; fi
 }
 
 echo "Smoke testing $BASE_URL"
