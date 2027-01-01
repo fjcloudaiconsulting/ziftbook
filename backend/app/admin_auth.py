@@ -162,11 +162,9 @@ def sign_in(credentials: auth.Credentials, request: Request, response: Response)
             # admin out. The password only buys a half session now (ZIF-71).
             limits.email_key("admin_sign_in", f"{credentials.email}|{pair_address}"): 5,
             # ZB-18: business sign-in's attempts from this address too, for every email, so one
-            # address gets PER_ADDRESS_LIMIT attempts at an email across both routes, fewer than
+            # address gets PER_ADDRESS_LIMIT attempts at an email across every route, fewer than
             # the challenge needs.
-            auth.attempt_key(credentials.email, limits.ip_key("sign_in", ip)): (
-                auth.PER_ADDRESS_LIMIT
-            ),
+            auth.attempt_key(credentials.email, ip): auth.PER_ADDRESS_LIMIT,
             address_key: 20,
         },
         auth.SIGN_IN_WINDOW,
