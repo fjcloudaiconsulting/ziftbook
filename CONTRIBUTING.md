@@ -185,6 +185,8 @@ Specifics:
   advisory locks and `SET ROLE`), so no session state reaches the next request; a new pooled engine adds the same
   listener. A setting meant for every connection goes in the engine's `connect_args` `options` (`-c lock_timeout=5s`),
   which the reset keeps, never in a `SET` after connecting.
+- Deployed environments run a pinned copy of `bootstrap.sql` kept in the cloud-infra repo, not this file (INFRA-297):
+  a change to `bootstrap.sql` must be copied there too.
 - A function `ziftbook_migrate` creates is executable by no other role (0048's default privileges): the migration
   that creates one the app calls also runs `GRANT EXECUTE ON FUNCTION ... TO ziftbook_app`, or `TO ziftbook_worker`
   when only a job calls it. Calls the app makes indirectly count too: a function in a `CHECK` constraint, a column
