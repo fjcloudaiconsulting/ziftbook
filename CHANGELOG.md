@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.50.0](https://github.com/fjcloudaiconsulting/ziftbook/compare/v0.49.0...v0.50.0) (2027-01-01)
+
+
+### Features
+
+* **backend:** The retention sweep deletes past Google busy times and expired OAuth attempts (ZIF-317) ([#533](https://github.com/fjcloudaiconsulting/ziftbook/issues/533)) ([74155bd](https://github.com/fjcloudaiconsulting/ziftbook/commit/74155bd3dfbe5136c95f668ee2e2035fac552220))
+* **backend:** warn about guesses at an admin's password on business sign-in (ZIF-249) ([#522](https://github.com/fjcloudaiconsulting/ziftbook/issues/522)) ([83bee1c](https://github.com/fjcloudaiconsulting/ziftbook/commit/83bee1c7368f6ea247336105289327bf4dba3904))
+* **backend:** Warn when the client history walk is slow (ZIF-257) ([#527](https://github.com/fjcloudaiconsulting/ziftbook/issues/527)) ([cc799bb](https://github.com/fjcloudaiconsulting/ziftbook/commit/cc799bbbc9298f9b89464085691cf45fe98f5147))
+
+
+### Bug Fixes
+
+* **auth:** Tell a platform admin without a business to use the admin sign-in (ZIF-251) ([#528](https://github.com/fjcloudaiconsulting/ziftbook/issues/528)) ([f5a8106](https://github.com/fjcloudaiconsulting/ziftbook/commit/f5a810625dcf056a092a10f8d27dac56a089249d))
+* **backend:** Count guesses at an admin's password over every route for the warning (ZIF-315) ([#537](https://github.com/fjcloudaiconsulting/ziftbook/issues/537)) ([d50bbd7](https://github.com/fjcloudaiconsulting/ziftbook/commit/d50bbd7816d3fc5ea2d2204e03e0faa25b442085))
+* **backend:** Invite acceptance spends the sign-in attempts per address (ZIF-248) ([#521](https://github.com/fjcloudaiconsulting/ziftbook/issues/521)) ([fc0bf7d](https://github.com/fjcloudaiconsulting/ziftbook/commit/fc0bf7d54b959905bccc8d378dcfd7cfda5ccf9d))
+* **ci:** scan cross-read tests recursively and narrow the route mapping (ZIF-303) ([#524](https://github.com/fjcloudaiconsulting/ziftbook/issues/524)) ([925c52f](https://github.com/fjcloudaiconsulting/ziftbook/commit/925c52ff9e1c9b93931dda0be42fcff155e174f1))
+* **deps:** update dependency fastapi to v0.168.5 ([#516](https://github.com/fjcloudaiconsulting/ziftbook/issues/516)) ([92a7a30](https://github.com/fjcloudaiconsulting/ziftbook/commit/92a7a30e9646c6e341d514fc995d5deecfa16def))
+* **deps:** update dependency uvicorn to v0.58.0 ([#539](https://github.com/fjcloudaiconsulting/ziftbook/issues/539)) ([7d13875](https://github.com/fjcloudaiconsulting/ziftbook/commit/7d13875e3b159f2fa138e147e62b358bc66424cc))
+* **deps:** update npm non-major ([#517](https://github.com/fjcloudaiconsulting/ziftbook/issues/517)) ([8e84edf](https://github.com/fjcloudaiconsulting/ziftbook/commit/8e84edf80b18b7b3297d590769de9d856d064d9f))
+* **web:** Console banner slot, inline banner links and one .body class (ZIF-305) ([#523](https://github.com/fjcloudaiconsulting/ziftbook/issues/523)) ([0b39c98](https://github.com/fjcloudaiconsulting/ziftbook/commit/0b39c98c59d49b9de9fda0ec7f5208315ca99e25))
+
 ## [0.49.0](https://github.com/fjcloudaiconsulting/ziftbook/compare/v0.48.0...v0.49.0) (2026-12-19)
 
 
