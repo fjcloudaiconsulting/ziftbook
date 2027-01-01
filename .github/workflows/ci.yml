@@ -218,6 +218,9 @@ jobs:
       image: ${{ matrix.image }}
       context: backend
       target: ${{ matrix.target }}
+    # Signs the pushed image; the key lives in the `release` environment. Not set: built, not signed (ZIF-319).
+    secrets:
+      COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
 
   frontend-image:
     name: Image (frontend)
@@ -232,6 +235,8 @@ jobs:
       target: prod
       # The frontend build reads the committed OpenAPI contract from the backend directory.
       build-contexts: backend=backend
+    secrets:
+      COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
 
   web:
     name: Frontend Tests
