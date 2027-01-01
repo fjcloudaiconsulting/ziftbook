@@ -133,7 +133,7 @@ def test_no_email_goes_to_someone_outside_the_tenant(people: People, clean_outbo
 def test_no_email_goes_to_a_removed_member(people: People, clean_outbox: None) -> None:
     end_membership(people.a, people.only_a)
     removed, live = f"{people.only_a}@example.com", f"{people.both}@example.com"
-    recipients = {removed, live}
+    recipients = {removed, live, "old@example.com"}
 
     def delivery_attempts() -> list[str]:
         return [call["To"] for call in MAILGUN_CALLS if call["To"] in recipients]
