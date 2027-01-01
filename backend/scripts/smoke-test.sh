@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
-# Post-deploy smoke (INFRA-120), same interface as TBD's scripts/smoke-test.sh. Run by cloud-infra's
-# post-deploy-smoke.sh against the live URL at the deployed tag. Read-only: two GETs, no writes.
+# Post-deploy smoke (INFRA-120), same interface as TBD's smoke script. Run by cloud-infra's
+# post-deploy smoke against the live URL at the deployed tag: it copies this file out of the backend
+# image (/app/scripts/smoke-test.sh, INFRA-303) and runs it with bash from another directory, so it
+# may use only bash, curl and python3 and must read nothing relative to itself.
+# Read-only: two GETs, no writes.
 #
 #   1. GET /api/healthz             liveness, no dependencies
 #   2. GET /api/health/dependencies 200 only when the database answers SELECT 1
