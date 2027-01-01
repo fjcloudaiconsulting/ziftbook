@@ -57,6 +57,9 @@ CMD ["alembic", "upgrade", "head"]
 # Backend image. The worker reuses it with another command.
 FROM runtime AS prod
 RUN --mount=type=bind,from=photo-check,source=/tmp/photo-check.ok,target=/tmp/photo-check.ok true
+# INFRA-303: the post-deploy smoke copies this file out of the image and runs it with bash on the CI machine.
+COPY scripts/smoke-test.sh ./scripts/smoke-test.sh
+RUN f=/app/scripts/smoke-test.sh && test -f "$f" && test ! -L "$f" && test -s "$f" && test -r "$f" && bash -n "$f"
 ARG APP_VERSION=dev
 ARG APP_REVISION=dev
 ENV ZIF_APP_VERSION=$APP_VERSION \
