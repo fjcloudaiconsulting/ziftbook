@@ -33,6 +33,7 @@ dev = [
     "moto[s3]==5.2.7",
     "mypy==2.4.1",
     "pytest",
+    "pytest-cov>=7.1.0",
     "pytest-split>=0.11.0",
     "pytest-xdist",
     "ruff==0.17.7",
@@ -64,3 +65,7 @@ filterwarnings = [
 script_location = "%(here)s/migrations"
 prepend_sys_path = ["."]
 file_template = "%%(rev)s_%%(slug)s"
+
+# relative_files: the shards record on other machines than the one that builds the report.
+[tool.coverage.run]
+relative_files = true
