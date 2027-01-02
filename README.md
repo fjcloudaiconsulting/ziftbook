@@ -1,5 +1,7 @@
 # ziftbook
 
+[![backend coverage](https://img.shields.io/endpoint?url=https%3A%2F%2Fgist.githubusercontent.com%2Fflamarion%2Ff195ef7d7c927448bc7ccfae53fb6d58%2Fraw%2Fziftbook-coverage-backend.json)](https://github.com/fjcloudaiconsulting/ziftbook/actions/workflows/ci.yml)
+
 Appointment booking for small service businesses.
 
 ## Getting started

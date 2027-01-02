@@ -199,7 +199,64 @@ jobs:
         run: uv run pytest -q tests/test_parallel_safety.py
       - name: Run backend tests
         if: matrix.group != 0
-        run: uv run pytest -n 4 --splits 8 --group ${{ matrix.group }} --splitting-algorithm least_duration --durations=20
+        env:
+          COVERAGE_FILE: .coverage.${{ matrix.group }}
+        run: >-
+          uv run pytest -n 4 --splits 8 --group ${{ matrix.group }} --splitting-algorithm least_duration --durations=20
+          --cov=app --cov-report=
+      # Reporting only: a failed upload must not fail the tests, which gate releases.
+      - name: Upload shard coverage data
+        if: matrix.group != 0
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-${{ matrix.group }}
+          path: backend/.coverage.${{ matrix.group }}
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
+
+  # One number for the whole backend: a single shard only covers its own slice. Reporting only, so no gate needs this job
+  # and it cannot fail the run. The number alone is published, no per-file report.
+  backend-coverage:
+    name: Backend Coverage
+    needs: api
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install backend dependencies
+        uses: fjcloudaiconsulting/.github/actions/uv-sync@v1
+      - name: Download shard coverage data
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: coverage-*
+          path: cov
+      - name: Combine the shards
+        id: total
+        run: |
+          # A missing shard would publish a number that is too low.
+          [ "$(find ../cov -name '.coverage.*' | wc -l)" -eq 8 ]
+          uv run coverage combine ../cov/coverage-*
+          total=$(uv run coverage report --format=total)
+          echo "total=$total" >> "$GITHUB_OUTPUT"
+          echo "Backend coverage: $total%" >> "$GITHUB_STEP_SUMMARY"
+      # The README badge reads this file. Same gist as tbd's badges.
+      - name: Publish the coverage badge
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ secrets.GIST_TOKEN }}
+          TOTAL: ${{ steps.total.outputs.total }}
+        run: |
+          jq -n --arg message "$TOTAL%" \
+            '{files: {"ziftbook-coverage-backend.json": {content: ({schemaVersion: 1, label: "backend coverage", $message, color: "blue"} | tojson)}}}' |
+            gh api -X PATCH gists/f195ef7d7c927448bc7ccfae53fb6d58 --input - --silent
 
   # Built once, on the main push, as sha-<7> (pull requests build without pushing). Release only retags these.
   backend-images:
