@@ -71,6 +71,14 @@ export function pageCount(total: number, pageSize: number): number {
   return Math.max(1, Math.ceil(total / pageSize));
 }
 
+/** The friendly label a catalog has for a setting key or audit action, else undefined: the screen shows
+ * the raw name in monospace, so a new key or action appears without a frontend release. */
+export function labelFor(labels: Record<string, string>, key: string): string | undefined {
+  if (!Object.hasOwn(labels, key)) return undefined;
+  const label = labels[key];
+  return typeof label === "string" && label !== "" ? label : undefined;
+}
+
 /** A business setting's value as the admin reads it: yes or no for a switch, a dash for nothing. */
 export function settingText(value: unknown, yes: string, no: string): string {
   if (typeof value === "boolean") return value ? yes : no;

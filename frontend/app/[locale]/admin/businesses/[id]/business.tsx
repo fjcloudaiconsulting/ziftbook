@@ -1,12 +1,12 @@
 "use client";
 
-import { useLocale, useTranslations } from "next-intl";
+import { useLocale, useMessages, useTranslations } from "next-intl";
 import { useEffect, useRef, useState } from "react";
 
 import { useRouter } from "@/i18n/navigation";
 
 import { adminReadBusiness, type BusinessDetail } from "@/api-client";
-import { needsSignIn, settingText, shortDate } from "@/lib/admin";
+import { labelFor, needsSignIn, settingText, shortDate } from "@/lib/admin";
 import { paymentFact } from "@/lib/calendar";
 import { dateLocale } from "@/lib/console";
 import { type Locale, serviceName } from "@/lib/services";
@@ -22,6 +22,8 @@ import { type Done, Suspension } from "./suspension";
  * data: the API sends none. Opening it is recorded in the platform audit log. */
 export function Business({ id }: { id: string }) {
   const t = useTranslations("Admin");
+  const settingLabels = useMessages().Admin.settingLabels;
+  const actionLabels = useMessages().Admin.actionLabels;
   const form = useTranslations("Form");
   const locale = useLocale();
   const tCalendar = useTranslations("Console.calendar");
@@ -159,14 +161,17 @@ export function Business({ id }: { id: string }) {
             <h2 className={admin.sectionTitle} id="settings">
               {t("settingsTitle")}
             </h2>
-            {/* The stored keys as the API names them: an admin tool, and every new key shows without a release here. */}
+            {/* Friendly labels where the catalog has one; a new key shows raw in monospace without a release here. */}
             <dl className={admin.facts}>
-              {Object.entries(business.settings).map(([key, value]) => (
-                <div key={key} className={admin.fact}>
-                  <dt className={admin.mono}>{key}</dt>
-                  <dd>{settingText(value, t("yes"), t("no"))}</dd>
-                </div>
-              ))}
+              {Object.entries(business.settings).map(([key, value]) => {
+                const label = labelFor(settingLabels, key);
+                return (
+                  <div key={key} className={admin.fact}>
+                    <dt className={label ? undefined : admin.mono}>{label ?? key}</dt>
+                    <dd>{settingText(value, t("yes"), t("no"))}</dd>
+                  </div>
+                );
+              })}
             </dl>
           </section>
 
@@ -178,18 +183,21 @@ export function Business({ id }: { id: string }) {
               <p className={styles.hint}>{t("noEvents")}</p>
             ) : (
               <ul className={styles.list}>
-                {business.events.map((event) => (
-                  <li key={event.id} className={styles.rowStatic}>
-                    <span className={styles.rowMain}>
-                      <span className={`${styles.rowTitle} ${admin.mono}`}>{event.action}</span>
-                      <span className={styles.rowMeta}>
-                        {[moment.format(new Date(event.created_at)), event.actor_user_id && names.get(event.actor_user_id), event.target_kind]
-                          .filter(Boolean)
-                          .join(" · ")}
+                {business.events.map((event) => {
+                  const label = labelFor(actionLabels, event.action);
+                  return (
+                    <li key={event.id} className={styles.rowStatic}>
+                      <span className={styles.rowMain}>
+                        <span className={label ? styles.rowTitle : `${styles.rowTitle} ${admin.mono}`}>{label ?? event.action}</span>
+                        <span className={styles.rowMeta}>
+                          {[moment.format(new Date(event.created_at)), event.actor_user_id && names.get(event.actor_user_id), event.target_kind]
+                            .filter(Boolean)
+                            .join(" · ")}
+                        </span>
                       </span>
-                    </span>
-                  </li>
-                ))}
+                    </li>
+                  );
+                })}
               </ul>
             )}
           </section>
